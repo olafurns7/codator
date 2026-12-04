@@ -188,11 +188,17 @@ func claudeModelHintWithFallback(args []string, fallback claudeModelFamily) clau
 		case arg == "--continue" || arg == "-c":
 			implicitOK = false
 			i++
-		case arg == "--add-dir" || arg == "--tools":
-			if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") {
+		case arg == "--add-dir" || arg == "--tools" ||
+			arg == "--disallowedTools" || arg == "--disallowed-tools" ||
+			strings.HasPrefix(arg, "--disallowedTools=") || strings.HasPrefix(arg, "--disallowed-tools="):
+			i++
+			if _, value, attached := strings.Cut(arg, "="); attached {
+				if value == "" || strings.HasPrefix(value, "-") {
+					return ""
+				}
+			} else if i == len(args) || strings.HasPrefix(args[i], "-") {
 				return ""
 			}
-			i++
 			for i < len(args) && !strings.HasPrefix(args[i], "-") {
 				i++
 			}

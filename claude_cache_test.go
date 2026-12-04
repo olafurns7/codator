@@ -1227,10 +1227,15 @@ func TestClaudeProjectionKeepsOneCopyOfRepeatedModelWindow(t *testing.T) {
 // An Opus lane started with the kit launcher's argv must not inherit a spent
 // Fable limit; Fable and an exhausted week still refuse.
 func TestKitLauncherOpusLaneIgnoresFableDenial(t *testing.T) {
-	launcher := func(model string, extra ...string) []string {
+	launcher := func(model string, strict bool, extra ...string) []string {
 		args := []string{"claude", "--account", "work", "--model", model, "--effort", "medium", "--dangerously-skip-permissions",
-			"--tools", "Bash,Read,Edit,Write,Grep,Glob,ToolSearch,Skill,WebFetch,WebSearch", "--strict-mcp-config",
-			"--settings", `{"agentPushNotifEnabled":false,"disableBundledSkills":true}`}
+			"--tools", "Bash,Read,Edit,Write,Grep,Glob,ToolSearch,Skill,WebFetch,WebSearch"}
+		if strict {
+			args = append(args, "--strict-mcp-config")
+		} else {
+			args = append(args, "--disallowedTools", "mcp__example__create_item", "--disallowedTools", "mcp__example__delete_item")
+		}
+		args = append(args, "--settings", `{"agentPushNotifEnabled":false,"disableBundledSkills":true}`)
 		return append(args, extra...)
 	}
 	push := []string{"--mcp-config", "/tmp/push.json", "--dangerously-load-development-channels", "server:taskr"}
@@ -1240,11 +1245,13 @@ func TestKitLauncherOpusLaneIgnoresFableDenial(t *testing.T) {
 		command  []string
 		eligible bool
 	}{
-		{"Opus", 43, launcher("claude-opus-5-5"), true},
-		{"Opus push", 43, launcher("claude-opus-5-5", push...), true},
-		{"Fable", 43, launcher("claude-fable-5-2", push...), false},
-		{"Opus with unknown flag keeps every limit", 43, launcher("claude-opus-5-5", "--future-flag"), false},
-		{"Opus at zero week headroom", 100, launcher("claude-opus-5-5", push...), false},
+		{"Opus", 43, launcher("claude-opus-5-5", true), true},
+		{"Opus push", 43, launcher("claude-opus-5-5", true, push...), true},
+		{"Fable", 43, launcher("claude-fable-5-2", true, push...), false},
+		{"rs- Opus", 77, launcher("claude-opus-5-5", false), true},
+		{"rs- Fable", 77, launcher("claude-fable-5-2", false), false},
+		{"Opus with unknown flag keeps every limit", 43, launcher("claude-opus-5-5", true, "--future-flag"), false},
+		{"Opus at zero week headroom", 100, launcher("claude-opus-5-5", true, push...), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dataHome, home, binDir, account := newFakeClaudeProfile(t)
