@@ -298,6 +298,8 @@ func TestClaudeModelHintForKitLauncherArgv(t *testing.T) {
 		args := []string{"--model", model, "--effort", "medium", "--dangerously-skip-permissions", "--tools", "Bash,Read,Edit,Write,Grep,Glob,ToolSearch,Skill,WebFetch,WebSearch"}
 		if strict {
 			args = append(args, "--strict-mcp-config")
+		} else {
+			args = append(args, "--disallowedTools", "mcp__example__create_item", "--disallowedTools", "mcp__example__delete_item")
 		}
 		args = append(args, "--settings", settings)
 		if push {
@@ -314,7 +316,8 @@ func TestClaudeModelHintForKitLauncherArgv(t *testing.T) {
 	}{
 		{"launch strict", worker("claude-opus-5-5", true, false), claudeModelOpus},
 		{"launch strict push", worker("claude-opus-5-5", true, true), claudeModelOpus},
-		{"launch research lane without strict", worker("claude-opus-5-5", false, false), claudeModelOpus},
+		{"launch rs- Opus lane", worker("claude-opus-5-5", false, false), claudeModelOpus},
+		{"launch rs- Fable lane", worker("claude-fable-5-2", false, false), claudeModelFable},
 		{"launch research push", worker("claude-opus-5-5", false, true), claudeModelOpus},
 		{"launch Fable 5.1", worker("claude-fable-5-1", true, true), claudeModelFable},
 		{"launch Fable 5.2", worker("claude-fable-5-2", true, true), claudeModelFable},
@@ -331,6 +334,14 @@ func TestClaudeModelHintForKitLauncherArgv(t *testing.T) {
 		{"tools option-looking value", []string{"--tools", "--model", "opus"}, ""},
 		{"missing tools value", []string{"--model", "opus", "--tools"}, ""},
 		{"tools then later model override", []string{"--model", "opus", "--tools", "Bash", "--model", "fable"}, ""},
+		{"disallowedTools several values", []string{"--disallowedTools", "Edit", "Write", "--model", "opus"}, claudeModelOpus},
+		{"disallowed-tools several values", []string{"--disallowed-tools", "Edit,Write", "Bash", "--model", "opus"}, claudeModelOpus},
+		{"missing disallowedTools value", []string{"--model", "opus", "--disallowedTools"}, ""},
+		{"disallowed-tools option-looking value", []string{"--disallowed-tools", "--model", "opus"}, ""},
+		{"attached disallowedTools with another value", []string{"--disallowedTools=Edit", "Write", "--model", "opus"}, claudeModelOpus},
+		{"attached disallowed-tools", []string{"--model", "opus", "--disallowed-tools=Edit,Write"}, claudeModelOpus},
+		{"empty attached disallowedTools value", []string{"--model", "opus", "--disallowedTools="}, ""},
+		{"option-looking attached disallowed-tools value", []string{"--model", "opus", "--disallowed-tools=--model"}, ""},
 		{"unknown flag stays conservative", append(worker("claude-opus-5-5", true, false), "--future-flag"), ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
