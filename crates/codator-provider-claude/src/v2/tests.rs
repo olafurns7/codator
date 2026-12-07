@@ -1868,6 +1868,35 @@ fn profile_plan_follows_native_organization_type_table() {
         Some("pro")
     );
     assert_eq!(plan(no_flags, json!({})), None);
+    // A present field decides alone, even unrecognised or malformed.
+    for (account, organization) in [
+        (
+            json!({}),
+            json!({"organization_type": "api", "subscription_type": "max"}),
+        ),
+        (
+            json!({}),
+            json!({"organization_type": "api", "subscription_type": "free"}),
+        ),
+        (
+            json!({"has_claude_max": true}),
+            json!({"organization_type": 5}),
+        ),
+        (
+            json!({"has_claude_max": true}),
+            json!({"organization_type": {"kind": "claude_max"}}),
+        ),
+        (
+            json!({"has_claude_max": true}),
+            json!({"organization_type": null, "subscription_type": "bogus"}),
+        ),
+    ] {
+        assert_eq!(
+            plan(account.clone(), organization.clone()),
+            None,
+            "{account} {organization}"
+        );
+    }
     // A different identity never yields a plan.
     for (email, org) in [
         ("other@example.test", "org-1"),
@@ -2002,4 +2031,139 @@ fn unrecognised_or_foreign_profiles_stay_unconfirmed_never_ineligible() {
         assert_eq!(saved.extra["claude_direct"]["identity_unconfirmed"], true);
         assert_eq!(http.gets("/profile"), 1);
     }
+}
+
+fn set_plan(fixture: &Fixture, plan: &str) {
+    let mut disk = fixture.disk();
+    disk["claudeAiOauth"]["subscriptionType"] = json!(plan);
+    write(&fixture.path(), disk.to_string(), 0o600);
+}
+
+fn set_identity(fixture: &Fixture, email: &str, org: &str) {
+    write(
+        &fixture.account.native_dir.join(".config.json"),
+        json!({"oauthAccount":{"emailAddress":email,"organizationUuid":org}}).to_string(),
+        0o600,
+    );
+}
+
+#[test]
+fn confirmation_cache_rechecks_local_identity_before_reuse() {
+    for (email, org) in [
+        ("other@example.test", "org-1"),
+        ("work@example.test", "org-2"),
+    ] {
+        let fixture = Fixture::new();
+        set_plan(&fixture, "pro");
+        let state = fixture.store.state_io();
+        let http = Mock::new([usable_usage(), usable_usage()], []);
+        assert!(
+            fixture
+                .observe(&state, &http, READ_ONLY, 0, false)
+                .quota
+                .eligible
+        );
+        set_identity(&fixture, email, org);
+        // The profile still names the original identity: not the configured one.
+        let changed = fixture.observe(&state, &http, READ_ONLY, 11, true);
+        assert!(
+            !changed.quota.eligible && !can_launch_explicit(&changed.quota),
+            "{email} {org}: {changed:?}"
+        );
+        assert_eq!(http.gets("/profile"), 2, "{email} {org}");
+    }
+}
+
+#[test]
+fn confirmation_cache_retires_a_lagging_credential_plan() {
+    let fixture = Fixture::new();
+    set_plan(&fixture, "free");
+    let state = fixture.store.state_io();
+    let free = profile(json!({}), json!({"organization_type": "claude_free"}));
+    let http = Mock {
+        profiles: Mutex::new(VecDeque::from([
+            Ok(HttpResponse {
+                status: 200,
+                retry_after: None,
+                body: PROFILE.as_bytes().to_vec(),
+            }),
+            profile_reply(free),
+        ])),
+        ..Mock::new([usable_usage(), usable_usage(), usable_usage()], [])
+    };
+    // Credentials lag the server's Max plan: the profile wins and is cached.
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    // The credentials catch up: still cached, and the lagging key is retired.
+    set_plan(&fixture, "max");
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 11, true)
+            .quota
+            .eligible
+    );
+    assert_eq!(http.gets("/profile"), 1);
+    assert_eq!(
+        fixture.saved(&state).extra["claude_direct"]["confirmation"]["credential_plan"],
+        json!(null)
+    );
+    // Back to free: re-verified, and the server now says Free.
+    set_plan(&fixture, "free");
+    let downgraded = fixture.observe(&state, &http, READ_ONLY, 22, true);
+    assert_eq!(http.gets("/profile"), 2);
+    assert!(
+        !downgraded.quota.eligible && !can_launch_explicit(&downgraded.quota),
+        "{downgraded:?}"
+    );
+}
+
+#[test]
+fn confirmation_cache_matches_plan_case_insensitively() {
+    let fixture = Fixture::new();
+    set_plan(&fixture, "MAX");
+    let state = fixture.store.state_io();
+    let http = Mock::new([usable_usage(), usable_usage()], []);
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 11, true)
+            .quota
+            .eligible
+    );
+    assert_eq!(http.gets("/profile"), 1);
+}
+
+#[test]
+fn unconfirmed_identity_never_exports_the_retained_observation() {
+    let fixture = Fixture::new();
+    let state = fixture.store.state_io();
+    let http = Mock::new([usable_usage(), usable_usage()], []);
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    let at = fixture.now + Duration::from_secs(1);
+    assert!(crate::snapshot::snapshot_windows(&fixture.saved(&state), at).is_some());
+
+    // A new login for another identity; the profile still answers for the old one.
+    fixture.credentials(NEXT_ACCESS, NEXT_REFRESH, 3600);
+    set_identity(&fixture, "other@example.test", "org-2");
+    let hidden = fixture.observe(&state, &http, READ_ONLY, 11, true);
+    assert!(!hidden.quota.eligible && !can_launch_explicit(&hidden.quota));
+    let saved = fixture.saved(&state);
+    assert_eq!(saved.extra["claude_direct"]["identity_unconfirmed"], true);
+    assert!(
+        crate::snapshot::snapshot_windows(&saved, fixture.now + Duration::from_secs(12)).is_none()
+    );
 }

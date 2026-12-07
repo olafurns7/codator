@@ -170,15 +170,18 @@ state file (§6).
   `/api/oauth/profile` whose `account.email` and `organization.uuid` match the native config's
   `oauthAccount`. The plan is the profile's, mapped as native claude 2.1.337 maps it:
   `organization.organization_type` `claude_max`/`claude_pro`/`claude_team`/`claude_enterprise` (also
-  accepted bare, and `free`/`claude_free` as free); `organization.subscription_type`, then
-  `account.has_claude_max`/`has_claude_pro`, only when `organization_type` is absent. When the
-  credentials' `subscriptionType` lags the profile, the profile's plan wins, as it does in native.
-  An identity mismatch or an unrecognised `organization_type` is unconfirmed (hidden, not
-  launchable), never "no subscription". Rate-limit availability comes from a
+  accepted bare, and `free`/`claude_free` as free). `organization.subscription_type`, then
+  `account.has_claude_max`/`has_claude_pro`, apply only when every stronger field is absent or
+  null; a present field decides alone, even when unrecognised or malformed. When the credentials'
+  `subscriptionType` lags the profile, the profile's plan wins, as it does in native. An identity
+  mismatch or an unrecognised plan is unconfirmed (hidden, not launchable, not exported), never
+  "no subscription". Rate-limit availability comes from a
   validated mapping of the usage response to Go's `rate_limits_available` / `rate_limits` decision
   (`claude.go:342-366`). A profile confirmation is reused for up to 24 hours while the refresh
-  fingerprint matches and the credentials' `subscriptionType` equals the confirmed plan or the one
-  seen at confirmation. Incomplete evidence stays `unknown` and never grants eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
+  fingerprint and the native config's email and organization match it, and the credentials'
+  `subscriptionType` equals the confirmed plan or the lagging plan seen at confirmation (retired once
+  the credentials show the confirmed plan). A busy native config lock leaves a cached confirmation
+  usable; without one it is unconfirmed. Incomplete evidence stays `unknown` and never grants eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
   an expired access token follows §6 and the native fallback handles non-auth direct failures. With
   refresh disabled, an expired access token uses the Phase 1 probe when the caller supplied a native
   path, and otherwise yields `unknown`. A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,

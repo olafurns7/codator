@@ -47,7 +47,13 @@ pub fn snapshot_windows(
 ) -> Option<(SystemTime, Vec<SnapshotWindow>)> {
     let probe = ProbeState::from_file(file, now).ok()?;
     let observed = probe.observed_at?.0;
-    if probe.outcome != Outcome::Usable || !probe.subscription || !fresh(observed, now) {
+    // A retained observation may belong to a previous identity until the profile confirms
+    // the current one; never export it under the current identity.
+    if probe.outcome != Outcome::Usable
+        || !probe.subscription
+        || probe.direct.identity_unconfirmed
+        || !fresh(observed, now)
+    {
         return None;
     }
     let usage: Usage = serde_json::from_value(probe.snapshot?).ok()?;

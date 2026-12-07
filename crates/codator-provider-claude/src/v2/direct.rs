@@ -416,18 +416,40 @@ impl Observation<'_> {
         };
         let fingerprint = disk.refresh_fp();
         let now = self.now();
-        if let Some(cached) = &probe.direct.confirmation
+        // `None` only when the native config lock is busy: the identity is unknown, not changed.
+        let local = self.local_identity();
+        if let Some(cached) = &mut probe.direct.confirmation
             && fingerprint.as_ref() == Some(&cached.refresh_fp)
-            && (cached.plan == plan || cached.credential_plan.as_deref() == Some(plan))
             && now
                 .duration_since(cached.at.0)
                 .is_ok_and(|age| age < CONFIRMATION_TTL)
+            && local.as_ref().is_none_or(|local| {
+                local
+                    .email
+                    .as_deref()
+                    .is_some_and(|email| email.eq_ignore_ascii_case(&cached.email))
+                    && local.org_uuid.as_deref() == Some(cached.org.as_str())
+            })
         {
-            return Ok(Profile::Verified(cached.plan.clone()));
+            if cached.plan.eq_ignore_ascii_case(plan) {
+                // The credentials caught up: a later change away from this plan re-verifies.
+                cached.credential_plan = None;
+                return Ok(Profile::Verified(cached.plan.clone()));
+            }
+            if cached
+                .credential_plan
+                .as_deref()
+                .is_some_and(|seen| seen.eq_ignore_ascii_case(plan))
+            {
+                return Ok(Profile::Verified(cached.plan.clone()));
+            }
         }
         probe.direct.confirmation = None;
-        let config = self.local_identity();
-        let (Some(email), Some(org)) = (config.email, config.org_uuid) else {
+        let Some(crate::Identity {
+            email: Some(email),
+            org_uuid: Some(org),
+        }) = local
+        else {
             return Ok(Profile::Unconfirmed);
         };
         let response = match self.get(file, probe, &self.endpoints.profile, disk) {
@@ -467,7 +489,7 @@ impl Observation<'_> {
         Ok(Profile::Verified(verified.to_owned()))
     }
 
-    fn local_identity(&self) -> crate::Identity {
+    fn local_identity(&self) -> Option<crate::Identity> {
         let native = self.refresh.native.path();
         let config = if fs::symlink_metadata(native.join(".config.json"))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -482,9 +504,9 @@ impl Observation<'_> {
             Instant::now() + CONFIG_WAIT,
             self.refresh.cancel,
         ) else {
-            return crate::Identity::default();
+            return None;
         };
-        identity(self.store, self.refresh.account)
+        Some(identity(self.store, self.refresh.account))
     }
 }
 
@@ -516,21 +538,23 @@ pub(super) fn profile_plan(profile: &Value, email: &str, org: &str) -> Option<&'
             _ => None,
         }
     };
-    named(&organization["organization_type"])
-        .or_else(|| named(&organization["subscription_type"]))
-        .or_else(|| {
-            if organization["organization_type"].is_string() {
-                // A type native does not map is a non-subscription organisation there;
-                // do not let account flags override it.
-                None
-            } else if account["has_claude_max"] == true {
-                Some("max")
-            } else if account["has_claude_pro"] == true {
-                Some("pro")
-            } else {
-                None
-            }
-        })
+    // A present field decides alone, even when unrecognised or malformed: native treats an
+    // unmapped type as no subscription, so a weaker field must not override it.
+    for field in [
+        &organization["organization_type"],
+        &organization["subscription_type"],
+    ] {
+        if !field.is_null() {
+            return named(field);
+        }
+    }
+    if account["has_claude_max"] == true {
+        Some("max")
+    } else if account["has_claude_pro"] == true {
+        Some("pro")
+    } else {
+        None
+    }
 }
 
 pub(super) fn to_native_usage(raw: &Value, plan: Option<&str>) -> Value {
