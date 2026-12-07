@@ -271,6 +271,31 @@ impl Usage {
             .unwrap_or_default();
         quota
     }
+
+    pub(crate) fn snapshot_metrics(&self, observed: SystemTime) -> Vec<(f64, Option<SystemTime>)> {
+        if !self.included_quota(observed).known {
+            return Vec::new();
+        }
+        let now = observed
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        self.buckets()
+            .filter_map(|(_, bucket)| bucket)
+            .flat_map(Bucket::windows)
+            .filter_map(|window| {
+                let used = window.valid_percent(now)?;
+                let resets_at = match window.resets_at {
+                    Some(secs) if secs >= 253_402_300_800.0 => return None,
+                    Some(secs) if secs > 0.0 => {
+                        Some(UNIX_EPOCH + Duration::try_from_secs_f64(secs).ok()?)
+                    }
+                    _ => None,
+                };
+                Some((used, resets_at))
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn subscription_plan(plan: &str) -> bool {

@@ -16,11 +16,46 @@ use codator_ipc::{REQUEST_TIMEOUT, Reply, Request};
 use codator_provider_claude as claude;
 use std::cell::OnceCell;
 use std::io::Write;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+pub fn watch(
+    store: &Store,
+    options: StatusOptions,
+    out: &mut dyn Write,
+    color: bool,
+    tty: bool,
+    cancel: &Cancel,
+) -> Result<(), String> {
+    let mut frame = Vec::new();
+    while !cancel.is_cancelled() {
+        let next = Instant::now() + Duration::from_secs(5);
+        frame.clear();
+        let result = run(store, &options, &mut frame, color, cancel);
+        if cancel.is_cancelled() {
+            break;
+        }
+        result?;
+        (|| {
+            if tty {
+                out.write_all(b"\x1b[2J\x1b[H")?;
+            }
+            out.write_all(&frame)?;
+            out.flush()
+        })()
+        .map_err(|err: std::io::Error| err.to_string())?;
+        while !cancel.is_cancelled() && Instant::now() < next {
+            std::thread::sleep(
+                next.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+        }
+    }
+    Ok(())
+}
 
 pub fn run(
     store: &Store,
-    options: StatusOptions,
+    options: &StatusOptions,
     out: &mut dyn Write,
     color: bool,
     cancel: &Cancel,
@@ -91,7 +126,7 @@ fn write_json(out: &mut dyn Write, report: &StatusReport) -> Result<(), String> 
 
 fn run_daemonless(
     store: &Store,
-    options: StatusOptions,
+    options: &StatusOptions,
     out: &mut dyn Write,
     color: bool,
     cancel: &Cancel,
@@ -118,7 +153,7 @@ fn run_daemonless(
                     &state,
                     provider,
                     entry,
-                    &options,
+                    options,
                     &default_model,
                     cancel,
                 )?;

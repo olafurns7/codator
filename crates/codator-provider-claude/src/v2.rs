@@ -196,6 +196,12 @@ pub fn observe_with_native(
     let Ok(mut probe) = ProbeState::from_file(&file, now) else {
         return reserve_invalid(state, account, file, now, model);
     };
+    if !force
+        && !was_auth
+        && let Some(imported) = crate::snapshot::cached(store, account, &file, &probe, now, model)
+    {
+        return imported;
+    }
     let credentials_expired = disk.as_ref().is_none_or(|disk| !disk.has_live_access(now));
     let can_use_native = native.is_some() && !policy.refresh_enabled;
     let before_expiry = probe.direct.access_until;

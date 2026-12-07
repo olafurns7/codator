@@ -27,6 +27,27 @@ pub(crate) enum Bucket {
     Sonnet,
 }
 
+/// Window roles on the snapshot wire. These carry the model and ranking semantics without labels.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotWindowKind {
+    Session,
+    Weekly,
+    #[serde(rename = "oauth_apps")]
+    OAuthApps,
+    Opus,
+    Sonnet,
+    Haiku,
+    Fable,
+    Other,
+}
+
+pub struct SnapshotWindow {
+    pub kind: SnapshotWindowKind,
+    pub used_percent: f64,
+    pub resets_at: Option<SystemTime>,
+}
+
 impl Bucket {
     const ALL: [Self; 5] = [
         Self::Session,
@@ -246,6 +267,82 @@ fn unknown(subscription: bool, reason: &str) -> Quota {
 }
 
 impl Usage {
+    pub(crate) fn snapshot_windows(&self, now: SystemTime) -> Option<Vec<SnapshotWindow>> {
+        use SnapshotWindowKind as Kind;
+        self.rate_limits
+            .as_ref()?
+            .windows()
+            .map(|(window, scope, rank)| {
+                let kind = match (scope, rank) {
+                    (Scope::All, Some(2)) => Kind::Session,
+                    (Scope::All, Some(0)) => Kind::Weekly,
+                    (Scope::All, _) => Kind::OAuthApps,
+                    (Scope::Opus, _) => Kind::Opus,
+                    (Scope::Sonnet, _) => Kind::Sonnet,
+                    (Scope::Haiku, _) => Kind::Haiku,
+                    (Scope::Fable, _) => Kind::Fable,
+                    (Scope::Unknown, _) => Kind::Other,
+                };
+                Some(SnapshotWindow {
+                    kind,
+                    used_percent: window.used(now).ok()?,
+                    resets_at: timestamp::reset(&window.resets_at).ok()?,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn from_snapshot(
+        windows: Vec<SnapshotWindow>,
+        observed: SystemTime,
+    ) -> Option<Self> {
+        use SnapshotWindowKind as Kind;
+        let mut limits = Limits::default();
+        let mut scoped = Vec::new();
+        for metric in windows {
+            let mut window = Window {
+                utilization: Some(metric.used_percent),
+                resets_at: json!(metric.resets_at.map(timestamp::format)),
+                ..Window::default()
+            };
+            window.used(observed).ok()?;
+            let fixed = match metric.kind {
+                Kind::Session => &mut limits.five_hour,
+                Kind::Weekly => &mut limits.seven_day,
+                Kind::OAuthApps => &mut limits.seven_day_oauth_apps,
+                kind => {
+                    window.display_name = match kind {
+                        Kind::Opus => Scope::Opus.label(),
+                        Kind::Sonnet => Scope::Sonnet.label(),
+                        Kind::Haiku => Scope::Haiku.label(),
+                        Kind::Fable => Scope::Fable.label(),
+                        _ => Scope::Unknown.label(),
+                    }
+                    .into();
+                    scoped.push(window);
+                    continue;
+                }
+            };
+            if fixed.replace(window).is_some() {
+                return None;
+            }
+        }
+        // The fixed Opus and Sonnet windows also travel as scoped metrics.
+        if scoped.len() > MAX_WINDOWS + 2 {
+            return None;
+        }
+        limits.model_scoped = Some(scoped);
+        let usage = Self {
+            subscription_type: Some("pro".into()),
+            rate_limits_available: Some(true),
+            rate_limits: Some(limits),
+        };
+        MODEL_CHOICES
+            .into_iter()
+            .all(|model| usage.quota(observed, model).known)
+            .then_some(usage)
+    }
+
     pub(crate) fn quota(&self, now: SystemTime, model: Option<ModelFamily>) -> Quota {
         let verified = self
             .subscription_type

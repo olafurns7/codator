@@ -4,6 +4,7 @@ use crate::doctor::doctor;
 use crate::signals::{Signals, check_cancel};
 use crate::status;
 use codator_cli::selection::{automatic_candidate, explicit_candidate, profile, validate_profile};
+use codator_cli::snapshot;
 use codator_cli::status_report::timestamp;
 use codator_core::account::{Account, Provider};
 use codator_core::cancel::Cancel;
@@ -18,7 +19,7 @@ use codator_provider_claude as claude;
 use codator_provider_codex as codex;
 use std::cell::OnceCell;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -43,10 +44,14 @@ pub fn execute(invocation: Invocation) -> Result<(), String> {
         _ => {}
     }
 
-    let signals = Signals::listen()?;
+    let watch = matches!(&invocation, Invocation::Status(options) if options.watch);
+    let signals = Signals::listen(watch)?;
     let cancel = &signals.cancel;
     if let Invocation::Doctor(provider) = invocation {
         return doctor(&mut io::stdout(), provider, cancel);
+    }
+    if let Invocation::SnapshotImport { file, hold } = invocation {
+        return snapshot::import(&file, hold, &mut io::stdout().lock(), cancel);
     }
     let store = Store::from_env()?;
     match invocation {
@@ -66,8 +71,20 @@ pub fn execute(invocation: Invocation) -> Result<(), String> {
             let term = std::env::var_os("TERM");
             let color =
                 crate::table::color_enabled(stdout.as_fd(), no_color.as_deref(), term.as_deref());
-            status::run(&store, options, &mut stdout.lock(), color, cancel)
+            if watch {
+                status::watch(
+                    &store,
+                    options,
+                    &mut stdout.lock(),
+                    color,
+                    stdout.is_terminal(),
+                    cancel,
+                )
+            } else {
+                status::run(&store, &options, &mut stdout.lock(), color, cancel)
+            }
         }
+        Invocation::SnapshotExport => snapshot::export(&store, &mut io::stdout().lock(), cancel),
         Invocation::Daemon { stop } => daemon::manage(&store, stop, cancel),
         Invocation::McpShare => {
             codex::sync_shared_mcp(&store, true, &mut io::stdout(), cancel).map(|_| ())
@@ -75,7 +92,9 @@ pub fn execute(invocation: Invocation) -> Result<(), String> {
         Invocation::McpLogin(inv) => {
             codex::login_mcp(&store, &inv, io::stdin().as_fd(), &mut io::stdout(), cancel)
         }
-        Invocation::Help | Invocation::Doctor(_) => unreachable!(),
+        Invocation::Help | Invocation::Doctor(_) | Invocation::SnapshotImport { .. } => {
+            unreachable!()
+        }
     }
 }
 

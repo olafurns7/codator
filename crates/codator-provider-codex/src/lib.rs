@@ -12,7 +12,7 @@ mod usage;
 pub use doctor::doctor_linux_sandbox;
 pub use mcp::{McpInvocation, login_mcp, parse_mcp_invocation};
 pub use mcp_share::{sync_shared_mcp, sync_shared_mcp_for_session};
-pub use probe::{probe, probe_with_native};
+pub use probe::{SnapshotMetrics, probe, probe_with_native, snapshot_account};
 pub use share::{share_config, share_config_for_session};
 
 use std::ffi::OsString;

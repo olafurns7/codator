@@ -153,6 +153,7 @@ pub fn build_row(
     row.last_good_windows = details.last_good_windows;
     row.known_exhausted = details.known_exhausted;
     row.unavailable = details.unavailable;
+    crate::snapshot::show_imported(store, account, &mut row, now);
     row
 }
 
