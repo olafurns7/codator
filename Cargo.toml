@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+codator-core = { path = "crates/codator-core" }
+codator-ipc = { path = "crates/codator-ipc" }
+codator-provider-claude = { path = "crates/codator-provider-claude" }
+codator-provider-codex = { path = "crates/codator-provider-codex" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+rustix = { version = "1.1.6", features = ["fs", "process", "thread", "net"] }
+sha2 = "0.11.3"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

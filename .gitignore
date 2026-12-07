@@ -10,3 +10,4 @@
 # Local agent skill installs.
 /.agents/
 /skills-lock.json
+/target
