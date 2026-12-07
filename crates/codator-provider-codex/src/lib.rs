@@ -12,7 +12,7 @@ mod usage;
 pub use doctor::doctor_linux_sandbox;
 pub use mcp::{McpInvocation, login_mcp, parse_mcp_invocation};
 pub use mcp_share::{sync_shared_mcp, sync_shared_mcp_for_session};
-pub use probe::probe;
+pub use probe::{probe, probe_with_native};
 pub use share::{share_config, share_config_for_session};
 
 use std::ffi::OsString;
@@ -65,7 +65,8 @@ pub fn args(native_dir: &Path, args: &[OsString]) -> Vec<OsString> {
     result
 }
 
-fn probe_env(native_dir: &Path, base: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+/// The isolated probe environment: the allow-listed caller variables plus the forced Codex homes.
+pub fn probe_env(native_dir: &Path, base: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
     let allowed = base
         .iter()
         .filter(|(key, _)| {

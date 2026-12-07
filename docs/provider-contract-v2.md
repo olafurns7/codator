@@ -169,11 +169,13 @@ state file (§6).
   access token. Subscription identity comes from `.credentials.json` (`subscriptionType`) confirmed by
   `/api/oauth/profile` and the native config's `oauthAccount`; rate-limit availability comes from a
   validated mapping of the usage response to Go's `rate_limits_available` / `rate_limits` decision
-  (`claude.go:342-366`). Incomplete evidence stays `unknown` and never grants eligibility. Parity with
-  the native parser is shown with golden fixtures first. The native probe can refresh tokens, so it is a
-  fallback only when refresh is enabled for that account and no spent-generation guard
-  (`pending_refresh_fp`, `fate_unknown`, `auth_dead`) applies; in the read-only daemon stage an expired
-  access token yields `unknown`.
+  (`claude.go:342-366`). A profile confirmation is reused for up to 24 hours while the refresh
+  fingerprint and subscription type match. Incomplete evidence stays `unknown` and never grants
+  eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
+  an expired access token follows §6 and the native fallback handles non-auth direct failures. With
+  refresh disabled, an expired access token uses the Phase 1 probe when the caller supplied a native
+  path, and otherwise yields `unknown`. A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,
+  `auth_dead`) blocks either native fallback.
 
 ### Retry and freshness
 
@@ -211,7 +213,7 @@ state file (§6).
 | --- | --- | --- |
 | 401/403 or recognized login error from the **usage** call | `auth_expired` | Refused until a later usable probe, `status --refresh` success, login, or a change of credential fingerprint (Phase 2) |
 | Top-level `"error": "invalid_grant"` from **`/v1/oauth/token`** (Phase 2) | `auth_dead`, `struck_fp = sha256(posted refresh token)` | Refused until the on-disk refresh token's fingerprint differs from `struck_fp` (re-login), which clears it on the next read |
-| POST to `/v1/oauth/token` possibly sent and no successor persisted (lost response, cancel, process death found on restart via `pending_refresh_fp`) (Phase 2) | `fate_unknown` | Never refresh again with that refresh token; clears only when the on-disk refresh token's fingerprint changes. A successful usage GET proves access only: it allows explicit launch while the access token lasts but never clears the guard |
+| POST to `/v1/oauth/token` possibly sent and no successor persisted (lost response or process death found on restart via `pending_refresh_fp`) (Phase 2) | `fate_unknown` | Never refresh again with that refresh token; clears only when the on-disk refresh token's fingerprint changes. A successful usage GET proves access only: it allows explicit launch while the access token lasts but never clears the guard |
 | `invalid_client`, org-policy 403 on the token endpoint, 429, 5xx, timeouts before send | `transport` / `rate_limit` | Never a strike |
 
 Codex keeps today's semantics (`codex_probe_state.go`): an auth rejection persists as `auth_expired` and
@@ -239,22 +241,34 @@ worker per account, with the Go probe environment.
 
 The refresh coordinator is the only Codator code that writes `.credentials.json`.
 
-1. Enter only on a `401` from the direct usage call (recording `rejected_access_fp`), or for the proactive
-   pre-launch check when the access token expires within 10 minutes. Skip in both cases when another live
-   Claude process on this host owns the login (`cswap/switcher.py:3083-3101`).
-2. Locks in order: account `.lock` (non-blocking), single-flight, then Claude Code's
-   `<native>/.oauth_refresh.lock` (stale after 60 s) and the credentials lock (stale after 60 s). A stale
-   lock is taken over by creating a sibling `<lock>.takeover` directory, re-checking the original's mtime
-   age inside it, removing the original only if still stale, creating a fresh lock and removing
-   `.takeover`. While held, the lock's mtime is touched every 3 s. Config locks (`.config.json` /
-   `.claude.json`, stale after 10 s) are never held across a network call.
+1. Enter on a `401` from the direct usage call (recording `rejected_access_fp`), when observation finds
+   the access token expired or its expiry unavailable, or at launch when the token expires within 10
+   minutes. Skip when another live Claude process on this host owns the login. A credential bound to a
+   different OAuth client ID remains native-owned.
+2. Native interoperation was **verified statically against 2.1.337**. Take the account `.lock`
+   (non-blocking), single-flight, then `<native>/.oauth_refresh.lock` and `<realpath(native)>.lock` in
+   that order. The latter is the legacy refresh lock. Both are stale after 60 s and updated every 5 s.
+   Native acquisition retries contention at 1–2 s intervals. Codator waits within its caller deadline.
+   During credential install or stash adoption, additionally take `<native>/.storage-write.lock`
+   (15 s stale, 7.5 s update, ten retries starting at 100 ms and capped at 1 s). Hold the write lock
+   for the on-disk read, comparison, and replace, and release it before any HTTP request. Config
+   writers use a sibling `.lock` for the selected `.config.json` or `.claude.json` (10 s stale).
+   Config locks are scoped to local I/O.
+   Native detects missing directories or changed mtime as compromise. Its optional early takeover
+   requires a matching `.oauth_refresh.lock.owner` record with a proven-dead holder in the same PID
+   domain and namespace, an unchanged lock mtime, and matching directory birthtimes. Codator relies
+   on the interoperable mtime heartbeat and stale path. Codator stale takeover uses a sibling
+   `<lock>.takeover` directory, rechecks mtime inside it, and removes only a still-stale original before
+   creating a fresh lock. A stale takeover directory can itself be removed. The native fallback gives
+   a fresh refresh lock up to 10 seconds to clear before killing the child group.
 3. Re-read `.credentials.json`. Adopt a matching `.unclaimed-<uuid>.json` first (step 6). **Adopt the
    on-disk token and skip the POST only if** its access-token fingerprint ≠ `rejected_access_fp` **and** it
    expires more than 10 minutes from now.
 4. Before sending, durably write `auth.pending_refresh_fp = sha256(refresh token)` to `state-v2.json`;
    if that write fails, do not send. Then `POST https://platform.claude.com/v1/oauth/token`, 30-second
-   timeout. If the response is lost or the request is cancelled after send: re-read the file once; if it
-   still holds the posted refresh token, set `fate_unknown` (§5). On start, a `pending_refresh_fp` whose
+   timeout. After transmission starts, the POST continues until the response or deadline even if the
+   caller cancels. If the response is lost, re-read the file once and set `fate_unknown` (§5) if it still
+   holds the posted refresh token. On start, a `pending_refresh_fp` whose
    refresh token is still on disk with no complete matching stash becomes `fate_unknown`; one whose token
    is gone is cleared.
 5. On 200, build the new record from the on-disk record, **preserving every unknown key**, and keep the
@@ -339,6 +353,19 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
   daemonless for that invocation.
 - The daemon returns launch metadata (account, native dir, quota summary) only. It never returns tokens.
   The CLI keeps the `.lock`, environment, sharing and exec.
+- Optional `<store>/codatord.json` (private 0600): `{"poll": false, "claude_refresh": []}`. `poll: true`
+  makes this host the designated poller for the store's Claude accounts (§5 budget); a polling daemon
+  does not idle-exit. Codex is never polled in the background: its probes stay live on demand (§5), so
+  the daemon keeps no Codex cache and the warm-read/launch latency targets apply to cached Claude state. `claude_refresh` names the
+  Claude accounts whose single-writer refresh (§6) is enabled. A missing file is the read-only stage: no
+  background polling and no refresh; an expired Claude access token then uses the Phase 1 native probe
+  through the caller's native path, as daemonless does (§5). On-demand observations from CLI requests obey
+  the same budget and deadlines.
+- The daemon never resolves native binaries from its own environment: requests carry the native paths the
+  CLI resolved in the caller's process. For Claude, the CLI sends `PrepareLaunch` (proactive refresh
+  check, which takes and releases the account `.lock` in the daemon) before it takes the lock for exec.
+- `state-v2.json` stays `schema_version: 2` in Phase 2. Phase 2 fields are additive, so a Phase 1 binary
+  on rollback reads them as valid and writes unknown fields back unchanged.
 
 ## 10. Snapshot exchange and Kumo preflight (Phase 3)
 
@@ -350,7 +377,8 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
   `observed_at` and `resets_at`, and only when newer than the local observation (monotonic). It never
   changes local `auth`, reservations, denials or `.lock` state, and skips busy accounts. Imported data is
   fresh until `min(observed_at + 5 min, observed_at + hold, earliest reset)`; import time never extends it.
-- Kumo's preflight uses `codator status --json --model <lane model>` as advisory only, across the herdr,
+- Kumo's preflight uses `codator status --json [--model <lane model>] <provider>` as advisory only (it
+  passes `--model` for Claude lanes only, since Codex model ids are a usage error), across the herdr,
   headless and tmux drivers; it treats `available_at: null` as "no known time" and keeps the post-claim
   failure path.
 

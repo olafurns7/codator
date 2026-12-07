@@ -69,6 +69,10 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      - name: Daemon loopback HTTP gate
+        run: |
+          cargo clippy --locked -p codatord --features test-endpoints --all-targets -- -D warnings
+          cargo test --locked -p codatord --features test-endpoints
 
   rust-macos:
     # Compile-only until macOS is a tested v2 target (keeps the 16-bit mode_t paths building).

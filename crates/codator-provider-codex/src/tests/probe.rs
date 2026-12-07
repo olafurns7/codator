@@ -160,6 +160,7 @@ fn isolated_app_server_uses_protocol_fixture_and_ignores_other_ids() {
         probe_native(
             &native,
             account,
+            &codator_core::env::current_env(),
             Instant::now() + Duration::from_secs(2),
             &Cancel::new(),
         )
@@ -234,6 +235,7 @@ fn native_rpc_auth_and_rate_limit_errors_gate_launch_and_redact_details() {
         probe_native(
             native,
             account,
+            &codator_core::env::current_env(),
             Instant::now() + Duration::from_secs(2),
             &cancel,
         )
@@ -492,7 +494,15 @@ time.sleep(20)
                 false,
                 &cancel,
                 SystemTime::now(),
-                || probe_native(&native, account, Instant::now() + PROBE_TIMEOUT, &cancel),
+                || {
+                    probe_native(
+                        &native,
+                        account,
+                        &codator_core::env::current_env(),
+                        Instant::now() + PROBE_TIMEOUT,
+                        &cancel,
+                    )
+                },
             )
         });
         let pid = wait_for_file(&account.native_dir.join("escaped.pid"))

@@ -17,7 +17,7 @@ codator-provider-codex = { path = "crates/codator-provider-codex" }
 serde = { version = "1.0.229", features = ["derive"] }
 # One serde_json is linked into every crate, so these features apply workspace-wide:
 # arbitrary_precision (Codex RPC numbers) and raw_value (Claude config preservation).
-serde_json = { version = "1.0.157", features = ["arbitrary_precision", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "float_roundtrip", "raw_value"] }
 rustix = { version = "1.1.6", features = ["fs", "process", "thread", "net", "event", "pipe"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"

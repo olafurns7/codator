@@ -11,10 +11,11 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::environment::probe_env;
+use crate::environment::{probe_env, probe_env_from};
 use crate::usage::MAX_FRAME;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const REFRESH_GRACE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +43,7 @@ impl From<ProbeFailure> for NativeProbeError {
 struct Reader {
     stdout: BufReader<ChildStdout>,
     exited: Option<ExitStatus>,
+    refresh_grace: Option<std::path::PathBuf>,
 }
 
 impl Reader {
@@ -52,6 +54,7 @@ impl Reader {
         Ok(Self {
             stdout: BufReader::new(stdout),
             exited: None,
+            refresh_grace: None,
         })
     }
 
@@ -97,7 +100,7 @@ impl Reader {
                     if self.exited.is_none()
                         && let Some(status) = child.try_wait().map_err(|_| OutputError::Io)?
                     {
-                        kill_group(child);
+                        cleanup_probe(child, self.refresh_grace.as_deref(), REFRESH_GRACE);
                         self.exited = Some(status);
                         continue;
                     }
@@ -240,6 +243,45 @@ pub(crate) fn probe_usage(
     profile: &Path,
     cancel: &Cancel,
 ) -> Result<Value, NativeProbeError> {
+    probe_usage_with_env(native, profile, cancel, probe_env(Some(profile)), false)
+}
+
+pub(crate) fn probe_usage_for_daemon(
+    native: &Path,
+    profile: &Path,
+    cancel: &Cancel,
+    base: &[(OsString, OsString)],
+) -> Result<Value, NativeProbeError> {
+    probe_usage_with_env(
+        native,
+        profile,
+        cancel,
+        probe_env_from(Some(profile), base),
+        true,
+    )
+}
+
+fn cleanup_probe(child: &mut Child, profile: Option<&Path>, grace: Duration) {
+    if let Some(profile) = profile {
+        let deadline = Instant::now() + grace;
+        while crate::v2::locks::fresh_refresh_lock(profile) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(POLL_INTERVAL));
+        }
+    }
+    cleanup(child);
+}
+
+fn probe_usage_with_env(
+    native: &Path,
+    profile: &Path,
+    cancel: &Cancel,
+    env: Vec<(OsString, OsString)>,
+    refresh_grace: bool,
+) -> Result<Value, NativeProbeError> {
     let transport = || ProbeFailure::new(ProbeFailureKind::Transport);
     if cancel.is_cancelled() {
         return Err(NativeProbeError::Cancelled);
@@ -261,16 +303,18 @@ pub(crate) fn probe_usage(
     let mut child = probe_command(native, &args)
         .current_dir(profile)
         .env_clear()
-        .envs(probe_env(Some(profile)))
+        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| transport())?;
+    let grace_profile = refresh_grace.then_some(profile);
     let (Some(mut input), Ok(mut reader)) = (child.stdin.take(), Reader::new(&mut child)) else {
-        cleanup(&mut child);
+        cleanup_probe(&mut child, grace_profile, REFRESH_GRACE);
         return Err(transport().into());
     };
+    reader.refresh_grace = grace_profile.map(Path::to_owned);
     let result = request(
         &mut child,
         &mut reader,
@@ -293,7 +337,7 @@ pub(crate) fn probe_usage(
     });
     drop(input);
     if reader.exited.is_none() {
-        cleanup(&mut child);
+        cleanup_probe(&mut child, grace_profile, REFRESH_GRACE);
     }
     result
 }

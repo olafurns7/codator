@@ -49,6 +49,10 @@ pub struct AuthState {
     /// SHA-256 (hex) of the refresh token that received `invalid_grant`.
     #[serde(default)]
     pub struck_fp: Option<String>,
+    /// SHA-256 (hex) of a refresh token that may have been sent to the token endpoint and has no
+    /// persisted successor yet (contract §6.4). Any non-null value is a spent-generation guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_refresh_fp: Option<String>,
     pub since: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -81,6 +85,8 @@ impl StateV2 {
 }
 
 /// What a read found.
+// One value per read under the account lock; boxing would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
     Missing,
@@ -214,6 +220,18 @@ mod tests {
         let again: Value = serde_json::from_slice(&io.raw(&account()).unwrap()).unwrap();
         assert_eq!(again["future"]["x"], 1);
         assert_eq!(again["auth"]["later"], true);
+    }
+
+    #[test]
+    fn pending_refresh_fp_is_a_typed_field() {
+        let raw = br#"{"schema_version":2,"provider":"claude",
+            "auth":{"status":"ok","pending_refresh_fp":"cd","since":"2026-12-07T00:00:00Z"}}"#;
+        let Loaded::Valid(state) = parse_state(Provider::Claude, raw) else {
+            panic!()
+        };
+        let auth = state.auth.unwrap();
+        assert_eq!(auth.pending_refresh_fp.as_deref(), Some("cd"));
+        assert!(!auth.extra.contains_key("pending_refresh_fp"));
     }
 
     #[test]

@@ -98,7 +98,7 @@ pub(crate) fn probe_env(native_dir: Option<&Path>) -> Vec<(OsString, OsString)> 
     probe_env_from(native_dir, &current_env())
 }
 
-fn probe_env_from(
+pub(crate) fn probe_env_from(
     native_dir: Option<&Path>,
     base: &[(OsString, OsString)],
 ) -> Vec<(OsString, OsString)> {

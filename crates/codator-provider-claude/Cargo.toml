@@ -12,6 +12,13 @@ serde_json.workspace = true
 codator-core.workspace = true
 rustix.workspace = true
 time.workspace = true
+httpdate.workspace = true
+# ureq trace logging can include untrusted response headers.
+log = { version = "0.4", features = ["max_level_off"] }
+sha2.workspace = true
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+uuid = { version = "=1.27.0", features = ["v4"] }
 
 [dev-dependencies]
 tempfile.workspace = true

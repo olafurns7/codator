@@ -1,4 +1,4 @@
-use crate::status::{elapsed, parse_time};
+use codator_cli::status_report::{elapsed, parse_time};
 use codator_core::quota::duration_text;
 use codator_core::status::{StatusAccount, StatusProvider, StatusWindow};
 use codator_provider_claude as claude;
@@ -403,7 +403,7 @@ fn notes(row: &StatusAccount, now: SystemTime) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::{empty_row, timestamp};
+    use codator_cli::status_report::{empty_row, timestamp};
     use codator_core::account::Provider;
     use codator_core::status::StatusKnownExhausted;
     use std::fs::File;
@@ -605,7 +605,7 @@ mod tests {
         let next = claude.next_probe_at.as_deref().unwrap();
         claude.reason = Some(format!(
             "all applicable usage headroom is exhausted; {}{next}",
-            crate::app::CLAUDE_RETRY_PREFIX
+            codator_cli::selection::CLAUDE_RETRY_PREFIX
         ));
         claude.windows = vec![
             window("Weekly (Fable)", None, None),
@@ -635,12 +635,12 @@ mod tests {
         claude.state = "unknown";
         claude.reason = Some(format!(
             "{}{}",
-            crate::app::CLAUDE_RETRY_PREFIX,
+            codator_cli::selection::CLAUDE_RETRY_PREFIX,
             claude.next_probe_at.as_deref().unwrap()
         ));
         let rendered = panel(&[claude], false, now);
         assert!(
-            rendered.contains(crate::app::CLAUDE_RETRY_PREFIX)
+            rendered.contains(codator_cli::selection::CLAUDE_RETRY_PREFIX)
                 && !rendered.contains("probe cooldown")
         );
     }

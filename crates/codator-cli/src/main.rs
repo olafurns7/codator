@@ -2,6 +2,7 @@
 
 mod app;
 mod cli;
+mod daemon;
 mod doctor;
 mod signals;
 mod status;

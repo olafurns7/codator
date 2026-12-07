@@ -1,15 +1,19 @@
 use crate::cli::{Invocation, USAGE};
+use crate::daemon;
 use crate::doctor::doctor;
 use crate::signals::{Signals, check_cancel};
 use crate::status;
+use codator_cli::selection::{automatic_candidate, explicit_candidate, profile, validate_profile};
+use codator_cli::status_report::timestamp;
 use codator_core::account::{Account, Provider};
 use codator_core::cancel::Cancel;
 use codator_core::env::current_env;
 use codator_core::process::find_native;
-use codator_core::quota::{Candidate, ModelFamily, Quota, best_candidate, can_launch_explicit};
+use codator_core::quota::{Candidate, ModelFamily, Quota, best_candidate};
 use codator_core::state::{AuthStatus, Loaded, StateIo};
 use codator_core::status::ProbeOutcome;
 use codator_core::store::{AccountEntry, AccountLock, LockError, Store};
+use codator_ipc::{Address, REQUEST_TIMEOUT, Reply, Request};
 use codator_provider_claude as claude;
 use codator_provider_codex as codex;
 use std::cell::OnceCell;
@@ -64,6 +68,7 @@ pub fn execute(invocation: Invocation) -> Result<(), String> {
                 crate::table::color_enabled(stdout.as_fd(), no_color.as_deref(), term.as_deref());
             status::run(&store, options, &mut stdout.lock(), color, cancel)
         }
+        Invocation::Daemon { stop } => daemon::manage(&store, stop, cancel),
         Invocation::McpShare => {
             codex::sync_shared_mcp(&store, true, &mut io::stdout(), cancel).map(|_| ())
         }
@@ -171,20 +176,13 @@ fn invalidate_login(state_io: &dyn StateIo, account: &Account) -> Result<(), Str
         && auth.status == AuthStatus::AuthExpired
     {
         auth.status = AuthStatus::Ok;
-        auth.since = status::timestamp(SystemTime::now());
+        auth.since = timestamp(SystemTime::now());
         changed = true;
     }
     if changed {
         state_io.store(account, &state).map_err(|_| err())?;
     }
     Ok(())
-}
-
-fn validate_profile(store: &Store, account: &Account) -> Result<(), String> {
-    store
-        .native_dir(account)
-        .map(|_| ())
-        .map_err(|_| "selected profile has an unsafe native directory".into())
 }
 
 pub(crate) fn probe(
@@ -226,6 +224,64 @@ fn launch(
 
     let runtime = OnceCell::new();
     let default_model = || *runtime.get_or_init(|| claude::runtime_default(&native, cancel));
+    let mut reconcile = None;
+    if let Ok((address, client)) = daemon::connect(store, true, cancel) {
+        let resolved = Some(native.clone());
+        let (codex, claude) = match provider {
+            Provider::Codex => (resolved, daemon::find(Provider::Claude)),
+            Provider::Claude => (daemon::find(Provider::Codex), resolved),
+        };
+        let models = if provider == Provider::Claude {
+            daemon::models(&accounts, |account| {
+                claude::launch_model(args, account, &default_model)
+            })
+        } else {
+            Default::default()
+        };
+        let request = Request::Select {
+            provider,
+            model: None,
+            account: name.map(str::to_owned),
+            exclude: Vec::new(),
+            natives: daemon::natives(codex, claude),
+            models,
+        };
+        match client.request(&request, REQUEST_TIMEOUT) {
+            Ok(Reply::Select { candidates }) => {
+                match take_daemon_selection(
+                    store,
+                    provider,
+                    name.is_some(),
+                    candidates,
+                    &address,
+                    cancel,
+                )? {
+                    DaemonSelection::Locked {
+                        account,
+                        summary,
+                        lock,
+                    } => {
+                        let quota = Quota {
+                            known: summary.known,
+                            on_credits: summary.on_credits,
+                            ..Quota::default()
+                        };
+                        return exec_selected(
+                            store,
+                            &native,
+                            args,
+                            Candidate { account, quota },
+                            lock,
+                            cancel,
+                        );
+                    }
+                    DaemonSelection::Fallback { lost_prepare } => reconcile = lost_prepare,
+                }
+            }
+            Ok(Reply::Error { code, message }) if code == "E_SELECTION" => return Err(message),
+            _ => {}
+        }
+    }
     let state = store.state_io();
     let probe = |account: &Account| {
         let model = if provider == Provider::Claude {
@@ -233,6 +289,11 @@ fn launch(
         } else {
             None
         };
+        if reconcile.as_deref() == Some(&account.name)
+            && let Some(outcome) = reconcile_prepare(&state, account)
+        {
+            return Ok(outcome);
+        }
         probe(store, &state, account, model, false, cancel)
     };
     let (selected, lock) = if let Some(name) = name {
@@ -244,6 +305,96 @@ fn launch(
     exec_selected(store, &native, args, selected, lock, cancel)
 }
 
+enum DaemonSelection {
+    Locked {
+        account: Account,
+        summary: codator_ipc::QuotaSummary,
+        lock: AccountLock,
+    },
+    Fallback {
+        lost_prepare: Option<String>,
+    },
+}
+
+fn take_daemon_selection(
+    store: &Store,
+    provider: Provider,
+    explicit: bool,
+    candidates: Vec<codator_ipc::LaunchCandidate>,
+    address: &Address,
+    cancel: &Cancel,
+) -> Result<DaemonSelection, String> {
+    let mut skipped = Vec::new();
+    for candidate in candidates {
+        check_cancel(cancel)?;
+        let name = &candidate.account;
+        let selected = (|| {
+            let account = profile(store.accounts(provider)?, provider, name)?;
+            if candidate.native_dir != account.native_dir {
+                return Err("selected profile has an unsafe native directory".into());
+            }
+            if provider == Provider::Claude {
+                match daemon::prepare(address, name, cancel) {
+                    Ok(Reply::Ok) => {}
+                    Ok(Reply::Error { code, message }) if code == "E_PREPARE" => {
+                        return Err(message);
+                    }
+                    Err(codator_ipc::Error::LostReply) => {
+                        return Ok(DaemonSelection::Fallback {
+                            lost_prepare: Some(name.clone()),
+                        });
+                    }
+                    _ => return Ok(DaemonSelection::Fallback { lost_prepare: None }),
+                }
+            }
+            let lock = store.lock(provider, name).map_err(|err| err.to_string())?;
+            validate_profile(store, &account)?;
+            Ok(DaemonSelection::Locked {
+                account,
+                summary: candidate.quota,
+                lock,
+            })
+        })();
+        match selected {
+            Err(reason) if !explicit => {
+                let reason = if reason == "account is busy" {
+                    "busy"
+                } else {
+                    &reason
+                };
+                skipped.push(format!("{name}: {reason}"));
+            }
+            result => return result,
+        }
+    }
+    Err(format!(
+        "no eligible {provider} accounts ({})",
+        skipped.join("; ")
+    ))
+}
+
+/// The daemon may have started a refresh before losing the connection. Read its committed
+/// outcome under the same account lock that protects any subsequent daemonless probe.
+fn reconcile_prepare(state: &dyn StateIo, account: &Account) -> Option<ProbeOutcome> {
+    let guarded = match state.load(account) {
+        Ok(Loaded::Missing) => false,
+        Ok(Loaded::Valid(state)) => state.auth.is_some_and(|auth| {
+            auth.pending_refresh_fp.is_some()
+                || matches!(auth.status, AuthStatus::AuthDead | AuthStatus::FateUnknown)
+        }),
+        Ok(Loaded::Invalid) | Err(_) => true,
+    };
+    guarded.then(|| ProbeOutcome {
+        failed: true,
+        quota: Quota {
+            probe_failure: Some(codator_core::failure::ProbeFailureKind::Auth),
+            reason: "cannot verify Claude refresh outcome; run codator status claude".into(),
+            ..Quota::default()
+        },
+        ..ProbeOutcome::default()
+    })
+}
+
 fn select_explicit(
     store: &Store,
     provider: Provider,
@@ -251,38 +402,11 @@ fn select_explicit(
     accounts: Vec<AccountEntry>,
     probe: &dyn Fn(&Account) -> Result<ProbeOutcome, String>,
 ) -> Result<(Candidate, AccountLock), String> {
-    let account = accounts
-        .into_iter()
-        .find(|entry| entry.name == name)
-        .ok_or_else(|| format!("no {provider} account named {name:?}"))?
-        .account
-        .map_err(|_| "selected profile has an unsafe native directory")?;
+    let account = profile(accounts, provider, name)?;
     let lock = store.lock(provider, name).map_err(|err| err.to_string())?;
     validate_profile(store, &account)?;
     let outcome = probe(&account)?;
-    let quota = outcome.quota;
-    if outcome.failed && !quota.subscription {
-        return Err(verification_error(
-            "cannot verify the selected subscription profile",
-            &quota,
-        ));
-    }
-    if outcome.failed && quota.known {
-        return Err(verification_error(
-            "cannot verify usage for the selected subscription profile",
-            &quota,
-        ));
-    }
-    if !quota.subscription {
-        return Err(verification_error(
-            "selected profile is not verified as a subscription account",
-            &quota,
-        ));
-    }
-    if !can_launch_explicit(&quota) {
-        return Err(format!("selected account is ineligible: {}", quota.reason));
-    }
-    Ok((Candidate { account, quota }, lock))
+    Ok((explicit_candidate(account, outcome)?, lock))
 }
 
 fn select_best(
@@ -318,13 +442,13 @@ fn select_best(
             continue;
         }
         let outcome = probe(&account)?;
-        let quota = outcome.quota;
-        if outcome.failed || !quota.subscription || !quota.eligible {
-            skipped.push(format!("{name}: {}", quota_reason(&quota)));
-            continue;
+        match automatic_candidate(account, outcome) {
+            Ok(candidate) => {
+                candidates.push(candidate);
+                locks.push(lock);
+            }
+            Err(reason) => skipped.push(reason),
         }
-        candidates.push(Candidate { account, quota });
-        locks.push(lock);
     }
     check_cancel(cancel)?;
     let winner = best_candidate(&candidates)
@@ -335,29 +459,6 @@ fn select_best(
         .zip(locks)
         .find(|(candidate, _)| candidate.account.name == name)
         .expect("ranked candidate has an account lock"))
-}
-
-pub(crate) const CLAUDE_RETRY_PREFIX: &str = "Claude usage probe cooling down; retry after ";
-
-fn quota_reason(quota: &Quota) -> &str {
-    if quota.reason.is_empty() {
-        "usage unknown"
-    } else if quota.probe_failure.is_some()
-        || quota.reason.contains(CLAUDE_RETRY_PREFIX)
-        || (quota.known && !quota.eligible)
-    {
-        &quota.reason
-    } else {
-        "usage unknown"
-    }
-}
-
-fn verification_error(message: &str, quota: &Quota) -> String {
-    if quota.probe_failure.is_some() || quota.reason.contains(CLAUDE_RETRY_PREFIX) {
-        format!("{message}: {}", quota.reason)
-    } else {
-        message.into()
-    }
 }
 
 fn exec_selected(
