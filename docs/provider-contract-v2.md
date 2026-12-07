@@ -339,6 +339,16 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
   daemonless for that invocation.
 - The daemon returns launch metadata (account, native dir, quota summary) only. It never returns tokens.
   The CLI keeps the `.lock`, environment, sharing and exec.
+- Optional `<store>/codatord.json` (private 0600): `{"poll": false, "claude_refresh": []}`. `poll: true`
+  makes this host the designated poller for the store's accounts (§5 budget). `claude_refresh` names the
+  Claude accounts whose single-writer refresh (§6) and native fallback are enabled. A missing file is the
+  read-only stage: no background polling and no refresh. On-demand observations from CLI requests obey
+  the same budget and deadlines.
+- The daemon never resolves native binaries from its own environment: requests carry the native paths the
+  CLI resolved in the caller's process. For Claude, the CLI sends `PrepareLaunch` (proactive refresh
+  check, which takes and releases the account `.lock` in the daemon) before it takes the lock for exec.
+- `state-v2.json` stays `schema_version: 2` in Phase 2. Phase 2 fields are additive, so a Phase 1 binary
+  on rollback reads them as valid and writes unknown fields back unchanged.
 
 ## 10. Snapshot exchange and Kumo preflight (Phase 3)
 

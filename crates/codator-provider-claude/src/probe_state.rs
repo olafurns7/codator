@@ -582,10 +582,7 @@ fn auth_denied(file: &StateV2) -> bool {
 fn has_spent_guard(file: &StateV2) -> bool {
     file.auth.as_ref().is_some_and(|auth| {
         matches!(auth.status, AuthStatus::AuthDead | AuthStatus::FateUnknown)
-            || auth
-                .extra
-                .get("pending_refresh_fp")
-                .is_some_and(|fp| !fp.is_null())
+            || auth.pending_refresh_fp.is_some()
     })
 }
 
@@ -593,15 +590,16 @@ fn set_auth(file: &mut StateV2, status: AuthStatus, now: SystemTime) {
     if file.auth.as_ref().is_some_and(|auth| auth.status == status) {
         return;
     }
-    let extra = file
-        .auth
-        .take()
-        .map_or_else(BTreeMap::new, |auth| auth.extra);
+    let (extra, pending_refresh_fp) = file.auth.take().map_or_else(
+        || (BTreeMap::new(), None),
+        |auth| (auth.extra, auth.pending_refresh_fp),
+    );
     file.auth = Some(AuthState {
         status,
         since: timestamp::format(now),
         credential_fp: None,
         struck_fp: None,
+        pending_refresh_fp,
         extra,
     });
 }

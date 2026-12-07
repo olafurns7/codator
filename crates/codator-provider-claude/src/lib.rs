@@ -8,6 +8,7 @@ mod setup;
 mod status;
 mod timestamp;
 mod usage;
+pub mod v2;
 
 pub use environment::env;
 pub use model::{launch_model, runtime_default};

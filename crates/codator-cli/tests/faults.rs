@@ -377,6 +377,7 @@ fn login_changes_cwd_and_only_invalidates_the_probe_and_phase_one_expiry() {
             status: auth_status,
             credential_fp: None,
             struck_fp: (auth_status == AuthStatus::AuthDead).then(|| "synthetic".into()),
+            pending_refresh_fp: None,
             since: "2026-01-01T00:00:00Z".into(),
             extra: [("future_auth_key".into(), json!(true))].into(),
         });

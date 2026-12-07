@@ -250,6 +250,7 @@ fn set_auth(state: &mut StateV2, status: AuthStatus, now: SystemTime) {
                 since: state_time(now),
                 credential_fp: None,
                 struck_fp: None,
+                pending_refresh_fp: None,
                 extra: Default::default(),
             });
         }
