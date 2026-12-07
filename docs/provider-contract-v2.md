@@ -166,12 +166,24 @@ state file (§6).
   token refresh. Codator never reads tokens in Phase 1, except `refreshTokenExpiresAt` for
   `login_expires_at`, as Go does.
 - **Phase 2:** `codatord` adds a direct `GET https://api.anthropic.com/api/oauth/usage` with the stored
-  access token. Subscription identity comes from `.credentials.json` (`subscriptionType`) confirmed by
-  `/api/oauth/profile` and the native config's `oauthAccount`; rate-limit availability comes from a
+  access token. Subscription identity requires a known `.credentials.json` `subscriptionType` and a
+  `/api/oauth/profile` whose `account.email` and `organization.uuid` match the native config's
+  `oauthAccount`. The plan is the profile's, mapped as native claude 2.1.337 maps it:
+  `organization.organization_type` `claude_max`/`claude_pro`/`claude_team`/`claude_enterprise` (also
+  accepted bare, and `free`/`claude_free` as free). `organization.subscription_type`, then
+  `account.has_claude_max`/`has_claude_pro`, apply only when every stronger field is absent or
+  null; a present field decides alone, even when unrecognised or malformed. When the credentials'
+  `subscriptionType` lags the profile, the profile's plan wins, as it does in native. An identity
+  mismatch or an unrecognised plan is unconfirmed (hidden, not launchable, not exported), never
+  "no subscription". Rate-limit availability comes from a
   validated mapping of the usage response to Go's `rate_limits_available` / `rate_limits` decision
   (`claude.go:342-366`). A profile confirmation is reused for up to 24 hours while the refresh
-  fingerprint and subscription type match. Incomplete evidence stays `unknown` and never grants
-  eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
+  fingerprint and the native config's email and organization match it, and the credentials'
+  `subscriptionType` equals the confirmed plan or the lagging plan seen at confirmation (retired once
+  the credentials show the confirmed plan). A native config lock that times out (contention) leaves a
+  cached confirmation usable; any other lock failure, or no cached confirmation, is unconfirmed. A
+  local identity that differs from the cached one is unconfirmed before re-confirmation starts, so a
+  failed or rate-limited profile request cannot keep the previous identity's allowance launchable. Incomplete evidence stays `unknown` and never grants eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
   an expired access token follows §6 and the native fallback handles non-auth direct failures. With
   refresh disabled, an expired access token uses the Phase 1 probe when the caller supplied a native
   path, and otherwise yields `unknown`. A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,

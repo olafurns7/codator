@@ -20,7 +20,8 @@ const ACCESS: &str = "fixture-secret-first-access";
 const REFRESH: &str = "fixture-secret-first-refresh";
 const NEXT_ACCESS: &str = "fixture-secret-next-access";
 const NEXT_REFRESH: &str = "fixture-secret-next-refresh";
-const PROFILE: &str = r#"{"account":{"email":"work@example.test"},"organization":{"uuid":"org-1","has_claude_max":true}}"#;
+// Shape of a live `/api/oauth/profile` body for a Max account (identity values replaced).
+const PROFILE: &str = r#"{"account":{"email":"work@example.test","has_claude_max":true,"has_claude_pro":false},"organization":{"uuid":"org-1","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","billing_type":"stripe_subscription"}}"#;
 const ENABLED: Policy = Policy {
     refresh_enabled: true,
 };
@@ -302,14 +303,19 @@ fn incomplete_profile_and_expired_read_only_never_grant_allowance() {
         [],
     );
     let unknown = fixture.observe(&state, &http, READ_ONLY, 0, true);
-    assert!(!unknown.quota.subscription && !unknown.quota.eligible);
-    assert_eq!(fixture.saved(&state).probe.unwrap()["outcome"], "unknown");
+    assert!(!unknown.quota.known && !unknown.quota.subscription && !unknown.quota.eligible);
+    // A foreign organisation is unconfirmed, not "no subscription".
+    assert_ne!(fixture.saved(&state).probe.unwrap()["outcome"], "usable");
+    assert_eq!(
+        fixture.saved(&state).extra["claude_direct"]["identity_unconfirmed"],
+        true
+    );
     assert_eq!(http.gets("/profile"), 1);
 
     fixture.credentials(ACCESS, REFRESH, 0);
     let unknown = fixture.observe(&state, &http, READ_ONLY, 11, true);
     assert!(!unknown.quota.subscription && !unknown.quota.eligible);
-    assert_eq!(fixture.saved(&state).probe.unwrap()["outcome"], "unknown");
+    assert_ne!(fixture.saved(&state).probe.unwrap()["outcome"], "usable");
     assert_eq!(http.gets("/usage"), 1);
     assert_eq!(http.posts(), 0);
 }
@@ -1790,5 +1796,418 @@ fn daemonless_import_requires_local_credentials_and_verified_identity() {
         );
         assert_eq!(outcome.quota.probe_failure, Some(ProbeFailureKind::Auth));
         assert_ne!(outcome.details.observed_at, Some(observed));
+    }
+}
+
+fn profile(account: Value, organization: Value) -> Value {
+    let mut account = account;
+    account["email"] = json!("work@example.test");
+    let mut organization = organization;
+    organization["uuid"] = json!("org-1");
+    json!({"account": account, "organization": organization})
+}
+
+#[test]
+fn profile_plan_follows_native_organization_type_table() {
+    let plan = |account: Value, organization: Value| {
+        direct::profile_plan(
+            &profile(account, organization),
+            "work@example.test",
+            "org-1",
+        )
+    };
+    let max_flags = json!({"has_claude_max": true, "has_claude_pro": false});
+    let no_flags = json!({"has_claude_max": false, "has_claude_pro": false});
+    for (kind, expected) in [
+        ("claude_max", Some("max")),
+        ("claude_pro", Some("pro")),
+        ("claude_team", Some("team")),
+        ("claude_enterprise", Some("enterprise")),
+        ("CLAUDE_MAX", Some("max")),
+        ("max", Some("max")),
+        ("pro", Some("pro")),
+        ("team", Some("team")),
+        ("enterprise", Some("enterprise")),
+        ("free", Some("free")),
+        ("claude_free", Some("free")),
+        // Native maps any other type to no subscription; Codator stays unconfirmed.
+        ("api", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            plan(no_flags.clone(), json!({"organization_type": kind})),
+            expected,
+            "{kind}"
+        );
+        // Account flags never override a type native recognises or rejects.
+        if kind != "claude_max" && kind != "CLAUDE_MAX" && kind != "max" {
+            assert_eq!(
+                plan(max_flags.clone(), json!({"organization_type": kind})),
+                expected,
+                "{kind} with has_claude_max"
+            );
+        }
+    }
+    // Live Max shape: flags on `account`, type on `organization`, no subscription_type.
+    let live: Value = serde_json::from_str(PROFILE).unwrap();
+    assert_eq!(
+        direct::profile_plan(&live, "WORK@example.test", "org-1"),
+        Some("max")
+    );
+    // Fallbacks only when organization_type is absent.
+    assert_eq!(
+        plan(no_flags.clone(), json!({"subscription_type": "pro"})),
+        Some("pro")
+    );
+    assert_eq!(plan(max_flags, json!({})), Some("max"));
+    assert_eq!(
+        plan(
+            json!({"has_claude_pro": true}),
+            json!({"organization_type": null})
+        ),
+        Some("pro")
+    );
+    assert_eq!(plan(no_flags, json!({})), None);
+    // A present field decides alone, even unrecognised or malformed.
+    for (account, organization) in [
+        (
+            json!({}),
+            json!({"organization_type": "api", "subscription_type": "max"}),
+        ),
+        (
+            json!({}),
+            json!({"organization_type": "api", "subscription_type": "free"}),
+        ),
+        (
+            json!({"has_claude_max": true}),
+            json!({"organization_type": 5}),
+        ),
+        (
+            json!({"has_claude_max": true}),
+            json!({"organization_type": {"kind": "claude_max"}}),
+        ),
+        (
+            json!({"has_claude_max": true}),
+            json!({"organization_type": null, "subscription_type": "bogus"}),
+        ),
+    ] {
+        assert_eq!(
+            plan(account.clone(), organization.clone()),
+            None,
+            "{account} {organization}"
+        );
+    }
+    // A different identity never yields a plan.
+    for (email, org) in [
+        ("other@example.test", "org-1"),
+        ("work@example.test", "org-2"),
+    ] {
+        assert_eq!(
+            direct::profile_plan(&live, email, org),
+            None,
+            "{email} {org}"
+        );
+    }
+    let mut missing = live.clone();
+    missing["organization"]
+        .as_object_mut()
+        .unwrap()
+        .remove("uuid");
+    assert_eq!(
+        direct::profile_plan(&missing, "work@example.test", "org-1"),
+        None
+    );
+}
+
+fn profile_reply(body: Value) -> Reply {
+    reply(200, body)
+}
+
+#[test]
+fn live_profile_shapes_verify_every_subscription_plan() {
+    for (credential_plan, kind, expected) in [
+        ("max", "claude_max", "max"),
+        // Live claude1: credentials still say pro, the server says Max.
+        ("pro", "claude_max", "max"),
+        ("pro", "claude_pro", "pro"),
+        ("max", "claude_pro", "pro"),
+        ("team", "claude_team", "team"),
+        ("enterprise", "claude_enterprise", "enterprise"),
+    ] {
+        let fixture = Fixture::new();
+        let mut disk = fixture.disk();
+        disk["claudeAiOauth"]["subscriptionType"] = json!(credential_plan);
+        write(&fixture.path(), disk.to_string(), 0o600);
+        let state = fixture.store.state_io();
+        let body = profile(
+            json!({"has_claude_max": kind == "claude_max", "has_claude_pro": kind == "claude_pro"}),
+            json!({"organization_type": kind, "billing_type": "stripe_subscription"}),
+        );
+        let http = Mock {
+            profiles: Mutex::new(VecDeque::from([profile_reply(body)])),
+            ..Mock::new([usable_usage(), usable_usage()], [])
+        };
+        let case = format!("{credential_plan} credentials, {kind} profile");
+        let first = fixture.observe(&state, &http, READ_ONLY, 0, false);
+        assert!(
+            first.quota.known && first.quota.subscription && first.quota.eligible,
+            "{case}: {first:?}"
+        );
+        assert!(can_launch_explicit(&first.quota), "{case}");
+        let saved = fixture.saved(&state);
+        let probe = saved.probe.unwrap();
+        // Stored snapshots normalise every subscription plan to "pro" (v1 parity);
+        // the verified plan lives in the confirmation cache.
+        assert_eq!(probe["snapshot"]["subscription_type"], "pro", "{case}");
+        assert_eq!(probe["outcome"], "usable", "{case}");
+        assert_eq!(
+            saved.extra["claude_direct"]["confirmation"]["plan"], expected,
+            "{case}"
+        );
+        assert_eq!(
+            saved.extra["claude_direct"]["confirmation"]["credential_plan"],
+            if credential_plan == expected {
+                json!(null)
+            } else {
+                json!(credential_plan)
+            },
+            "{case}"
+        );
+        assert_eq!(
+            saved.auth.as_ref().map(|auth| auth.status),
+            Some(AuthStatus::Ok),
+            "{case}"
+        );
+        assert_eq!(first.details.auth_status, Some(AuthStatus::Ok), "{case}");
+        // The confirmation is cached even when the credentials' plan lags the profile.
+        let second = fixture.observe(&state, &http, READ_ONLY, 11, true);
+        assert!(second.quota.eligible, "{case}: {second:?}");
+        assert_eq!(http.gets("/profile"), 1, "{case}");
+        assert_eq!(http.gets("/usage"), 2, "{case}");
+    }
+}
+
+#[test]
+fn unrecognised_or_foreign_profiles_stay_unconfirmed_never_ineligible() {
+    for body in [
+        profile(
+            json!({"has_claude_max": true}),
+            json!({"organization_type": "api"}),
+        ),
+        profile(json!({}), json!({})),
+        json!({
+            "account": {"email": "other@example.test", "has_claude_max": true},
+            "organization": {"uuid": "org-1", "organization_type": "claude_max"},
+        }),
+        json!({
+            "account": {"email": "work@example.test", "has_claude_max": true},
+            "organization": {"uuid": "org-2", "organization_type": "claude_max"},
+        }),
+    ] {
+        let fixture = Fixture::new();
+        let state = fixture.store.state_io();
+        let http = Mock {
+            profiles: Mutex::new(VecDeque::from([profile_reply(body.clone())])),
+            ..Mock::new([usable_usage()], [])
+        };
+        let outcome = fixture.observe(&state, &http, READ_ONLY, 0, true);
+        assert!(
+            !outcome.quota.known && !outcome.quota.eligible,
+            "{body}: {outcome:?}"
+        );
+        assert!(!can_launch_explicit(&outcome.quota), "{body}");
+        assert_ne!(
+            outcome.quota.reason, "ordinary included usage is disallowed",
+            "{body}: an unconfirmed profile must not read as no subscription"
+        );
+        let saved = fixture.saved(&state);
+        if let Some(probe) = &saved.probe {
+            assert!(
+                !(probe["snapshot"]["subscription_type"].is_null()
+                    && probe["snapshot"]["rate_limits_available"] == true),
+                "{body}: {probe}"
+            );
+        }
+        assert_eq!(saved.extra["claude_direct"]["identity_unconfirmed"], true);
+        assert_eq!(http.gets("/profile"), 1);
+    }
+}
+
+fn set_plan(fixture: &Fixture, plan: &str) {
+    let mut disk = fixture.disk();
+    disk["claudeAiOauth"]["subscriptionType"] = json!(plan);
+    write(&fixture.path(), disk.to_string(), 0o600);
+}
+
+fn set_identity(fixture: &Fixture, email: &str, org: &str) {
+    write(
+        &fixture.account.native_dir.join(".config.json"),
+        json!({"oauthAccount":{"emailAddress":email,"organizationUuid":org}}).to_string(),
+        0o600,
+    );
+}
+
+#[test]
+fn confirmation_cache_rechecks_local_identity_before_reuse() {
+    for (email, org) in [
+        ("other@example.test", "org-1"),
+        ("work@example.test", "org-2"),
+    ] {
+        let fixture = Fixture::new();
+        set_plan(&fixture, "pro");
+        let state = fixture.store.state_io();
+        let http = Mock::new([usable_usage(), usable_usage()], []);
+        assert!(
+            fixture
+                .observe(&state, &http, READ_ONLY, 0, false)
+                .quota
+                .eligible
+        );
+        set_identity(&fixture, email, org);
+        // The profile still names the original identity: not the configured one.
+        let changed = fixture.observe(&state, &http, READ_ONLY, 11, true);
+        assert!(
+            !changed.quota.eligible && !can_launch_explicit(&changed.quota),
+            "{email} {org}: {changed:?}"
+        );
+        assert_eq!(http.gets("/profile"), 2, "{email} {org}");
+    }
+}
+
+#[test]
+fn confirmation_cache_retires_a_lagging_credential_plan() {
+    let fixture = Fixture::new();
+    set_plan(&fixture, "free");
+    let state = fixture.store.state_io();
+    let free = profile(json!({}), json!({"organization_type": "claude_free"}));
+    let http = Mock {
+        profiles: Mutex::new(VecDeque::from([
+            Ok(HttpResponse {
+                status: 200,
+                retry_after: None,
+                body: PROFILE.as_bytes().to_vec(),
+            }),
+            profile_reply(free),
+        ])),
+        ..Mock::new([usable_usage(), usable_usage(), usable_usage()], [])
+    };
+    // Credentials lag the server's Max plan: the profile wins and is cached.
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    // The credentials catch up: still cached, and the lagging key is retired.
+    set_plan(&fixture, "max");
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 11, true)
+            .quota
+            .eligible
+    );
+    assert_eq!(http.gets("/profile"), 1);
+    assert_eq!(
+        fixture.saved(&state).extra["claude_direct"]["confirmation"]["credential_plan"],
+        json!(null)
+    );
+    // Back to free: re-verified, and the server now says Free.
+    set_plan(&fixture, "free");
+    let downgraded = fixture.observe(&state, &http, READ_ONLY, 22, true);
+    assert_eq!(http.gets("/profile"), 2);
+    assert!(
+        !downgraded.quota.eligible && !can_launch_explicit(&downgraded.quota),
+        "{downgraded:?}"
+    );
+}
+
+#[test]
+fn confirmation_cache_matches_plan_case_insensitively() {
+    let fixture = Fixture::new();
+    set_plan(&fixture, "MAX");
+    let state = fixture.store.state_io();
+    let http = Mock::new([usable_usage(), usable_usage()], []);
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 11, true)
+            .quota
+            .eligible
+    );
+    assert_eq!(http.gets("/profile"), 1);
+}
+
+#[test]
+fn unconfirmed_identity_never_exports_the_retained_observation() {
+    let fixture = Fixture::new();
+    let state = fixture.store.state_io();
+    let http = Mock::new([usable_usage(), usable_usage()], []);
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    let at = fixture.now + Duration::from_secs(1);
+    assert!(crate::snapshot::snapshot_windows(&fixture.saved(&state), at).is_some());
+
+    // A new login for another identity; the profile still answers for the old one.
+    fixture.credentials(NEXT_ACCESS, NEXT_REFRESH, 3600);
+    set_identity(&fixture, "other@example.test", "org-2");
+    let hidden = fixture.observe(&state, &http, READ_ONLY, 11, true);
+    assert!(!hidden.quota.eligible && !can_launch_explicit(&hidden.quota));
+    let saved = fixture.saved(&state);
+    assert_eq!(saved.extra["claude_direct"]["identity_unconfirmed"], true);
+    assert!(
+        crate::snapshot::snapshot_windows(&saved, fixture.now + Duration::from_secs(12)).is_none()
+    );
+}
+
+#[test]
+fn changed_identity_stays_hidden_when_reconfirmation_fails() {
+    for failure in ["rate limit", "invalid lock"] {
+        let fixture = Fixture::new();
+        set_plan(&fixture, "pro");
+        let state = fixture.store.state_io();
+        let http = Mock {
+            profiles: Mutex::new(VecDeque::from([
+                Ok(HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: PROFILE.as_bytes().to_vec(),
+                }),
+                reply(429, json!({})),
+            ])),
+            ..Mock::new([usable_usage(), usable_usage()], [])
+        };
+        assert!(
+            fixture
+                .observe(&state, &http, READ_ONLY, 0, false)
+                .quota
+                .eligible
+        );
+        set_identity(&fixture, "other@example.test", "org-2");
+        if failure == "invalid lock" {
+            write(
+                &fixture.account.native_dir.join(".config.json.lock"),
+                "not a lock directory",
+                0o600,
+            );
+        }
+        let changed = fixture.observe(&state, &http, READ_ONLY, 11, true);
+        assert!(
+            !changed.quota.eligible && !can_launch_explicit(&changed.quota),
+            "{failure}: {changed:?}"
+        );
+        assert_eq!(
+            fixture.saved(&state).extra["claude_direct"]["identity_unconfirmed"],
+            true,
+            "{failure}"
+        );
     }
 }
