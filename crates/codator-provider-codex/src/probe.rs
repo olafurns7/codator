@@ -3,6 +3,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use codator_core::account::{Account, Provider};
 use codator_core::cancel::Cancel;
+use codator_core::env::current_env;
 use codator_core::failure::{ProbeFailureKind, probe_failure_reason};
 use codator_core::process::{find_native, probe_command};
 use codator_core::quota::{Quota, UsageWindow};
@@ -16,7 +17,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::rpc::{APP_SERVER, Rpc, RpcError, check_deadline};
 use crate::usage::{Usage, subscription_plan};
-use crate::{isolated_env, timestamp};
+use crate::{probe_env, timestamp};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const FENCE: Duration = Duration::from_secs(10);
@@ -49,6 +50,7 @@ struct Identity {
 fn probe_native(
     path: &std::path::Path,
     account: &Account,
+    base: &[(std::ffi::OsString, std::ffi::OsString)],
     deadline: Instant,
     cancel: &Cancel,
 ) -> ProbeOutcome {
@@ -57,7 +59,7 @@ fn probe_native(
         let mut rpc = Rpc::start(
             probe_command(path, &probe_args())
                 .env_clear()
-                .envs(isolated_env(&account.native_dir))
+                .envs(probe_env(&account.native_dir, base))
                 .current_dir(&account.native_dir),
         )
         .map_err(|_| RpcError::Io)?;
@@ -283,12 +285,37 @@ fn window_details(window: &UsageWindow, known: bool) -> StatusWindow {
 }
 
 /// Caller holds the selected account's lock for the entire probe and state transaction.
+/// Resolves native Codex on this process's `PATH` and uses this process's environment.
 pub fn probe(
     store: &Store,
     state: &dyn StateIo,
     account: &Account,
     force: bool,
     cancel: &Cancel,
+) -> ProbeOutcome {
+    let native = find_native(Provider::Codex).ok();
+    probe_with_native(
+        store,
+        state,
+        account,
+        force,
+        cancel,
+        native.as_deref(),
+        &current_env(),
+    )
+}
+
+/// The Phase 1 probe transaction with a caller-resolved native path and caller base environment
+/// (`codatord` passes the CLI's values; it never searches its own `PATH`). `None` means no native
+/// Codex is known and records a transport failure without searching.
+pub fn probe_with_native(
+    store: &Store,
+    state: &dyn StateIo,
+    account: &Account,
+    force: bool,
+    cancel: &Cancel,
+    native: Option<&std::path::Path>,
+    base: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> ProbeOutcome {
     probe_with(state, account, force, cancel, SystemTime::now(), || {
         if !store
@@ -297,9 +324,9 @@ pub fn probe(
         {
             return local_failure(account, "Codex native directory is unsafe or unavailable");
         }
-        match find_native(Provider::Codex) {
-            Ok(path) => probe_native(&path, account, Instant::now() + PROBE_TIMEOUT, cancel),
-            Err(_) => failure(account, Quota::default(), ProbeFailureKind::Transport, true),
+        match native {
+            Some(path) => probe_native(path, account, base, Instant::now() + PROBE_TIMEOUT, cancel),
+            None => failure(account, Quota::default(), ProbeFailureKind::Transport, true),
         }
     })
 }

@@ -2,6 +2,8 @@
 //! OAuth refresh (contract §5 Phase 2, §6). Signatures are the frozen Phase 2 seam
 //! (`phase2-seams.md`); the bodies in this lead stub fail closed until W5 replaces them.
 
+use std::ffi::OsString;
+use std::path::Path;
 use std::time::{Instant, SystemTime};
 
 use codator_core::account::Account;
@@ -96,9 +98,43 @@ pub struct Policy {
 }
 
 /// Caller holds the account `.lock`. Direct usage observation; on a usage 401 with refresh enabled
-/// and no spent-generation guard, runs the §6 refresh and retries the usage GET once.
+/// and no spent-generation guard, runs the §6 refresh and retries the usage GET once. No native
+/// fallback: equivalent to [`observe_with_native`] with `native = None`.
 #[allow(clippy::too_many_arguments)]
 pub fn observe(
+    store: &Store,
+    state: &dyn StateIo,
+    account: &Account,
+    model: Option<ModelFamily>,
+    force: bool,
+    policy: &Policy,
+    http: &dyn Http,
+    ep: &Endpoints,
+    now: SystemTime,
+    cancel: &Cancel,
+) -> ProbeOutcome {
+    observe_with_native(
+        store,
+        state,
+        account,
+        model,
+        force,
+        policy,
+        http,
+        ep,
+        now,
+        cancel,
+        None,
+        &[],
+    )
+}
+
+/// [`observe`] plus the §5 native fallback probe, using the native `claude` path and base
+/// environment the CLI resolved in the caller's process (`codatord` never searches its own `PATH`).
+/// The fallback runs only when `native` is `Some`, refresh is enabled for the account and no
+/// spent-generation guard applies.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_with_native(
     _store: &Store,
     _state: &dyn StateIo,
     _account: &Account,
@@ -109,6 +145,8 @@ pub fn observe(
     _ep: &Endpoints,
     _now: SystemTime,
     _cancel: &Cancel,
+    _native: Option<&Path>,
+    _base: &[(OsString, OsString)],
 ) -> ProbeOutcome {
     ProbeOutcome {
         failed: true,
