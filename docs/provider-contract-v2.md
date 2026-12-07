@@ -180,8 +180,10 @@ state file (§6).
   (`claude.go:342-366`). A profile confirmation is reused for up to 24 hours while the refresh
   fingerprint and the native config's email and organization match it, and the credentials'
   `subscriptionType` equals the confirmed plan or the lagging plan seen at confirmation (retired once
-  the credentials show the confirmed plan). A busy native config lock leaves a cached confirmation
-  usable; without one it is unconfirmed. Incomplete evidence stays `unknown` and never grants eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
+  the credentials show the confirmed plan). A native config lock that times out (contention) leaves a
+  cached confirmation usable; any other lock failure, or no cached confirmation, is unconfirmed. A
+  local identity that differs from the cached one is unconfirmed before re-confirmation starts, so a
+  failed or rate-limited profile request cannot keep the previous identity's allowance launchable. Incomplete evidence stays `unknown` and never grants eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
   an expired access token follows §6 and the native fallback handles non-auth direct failures. With
   refresh disabled, an expired access token uses the Phase 1 probe when the caller supplied a native
   path, and otherwise yields `unknown`. A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,

@@ -2167,3 +2167,47 @@ fn unconfirmed_identity_never_exports_the_retained_observation() {
         crate::snapshot::snapshot_windows(&saved, fixture.now + Duration::from_secs(12)).is_none()
     );
 }
+
+#[test]
+fn changed_identity_stays_hidden_when_reconfirmation_fails() {
+    for failure in ["rate limit", "invalid lock"] {
+        let fixture = Fixture::new();
+        set_plan(&fixture, "pro");
+        let state = fixture.store.state_io();
+        let http = Mock {
+            profiles: Mutex::new(VecDeque::from([
+                Ok(HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: PROFILE.as_bytes().to_vec(),
+                }),
+                reply(429, json!({})),
+            ])),
+            ..Mock::new([usable_usage(), usable_usage()], [])
+        };
+        assert!(
+            fixture
+                .observe(&state, &http, READ_ONLY, 0, false)
+                .quota
+                .eligible
+        );
+        set_identity(&fixture, "other@example.test", "org-2");
+        if failure == "invalid lock" {
+            write(
+                &fixture.account.native_dir.join(".config.json.lock"),
+                "not a lock directory",
+                0o600,
+            );
+        }
+        let changed = fixture.observe(&state, &http, READ_ONLY, 11, true);
+        assert!(
+            !changed.quota.eligible && !can_launch_explicit(&changed.quota),
+            "{failure}: {changed:?}"
+        );
+        assert_eq!(
+            fixture.saved(&state).extra["claude_direct"]["identity_unconfirmed"],
+            true,
+            "{failure}"
+        );
+    }
+}

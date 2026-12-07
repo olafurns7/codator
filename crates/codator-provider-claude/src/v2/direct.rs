@@ -418,18 +418,28 @@ impl Observation<'_> {
         let now = self.now();
         // `None` only when the native config lock is busy: the identity is unknown, not changed.
         let local = self.local_identity();
+        let same_identity = |cached: &ConfirmedIdentity, local: &crate::Identity| {
+            local
+                .email
+                .as_deref()
+                .is_some_and(|email| email.eq_ignore_ascii_case(&cached.email))
+                && local.org_uuid.as_deref() == Some(cached.org.as_str())
+        };
+        if let (Some(cached), Some(local)) = (&probe.direct.confirmation, &local)
+            && !same_identity(cached, local)
+        {
+            // Revoke the confirmed identity's allowance now, so a failed or rate-limited
+            // re-confirmation cannot leave it launchable for the new identity.
+            probe.direct.identity_unconfirmed = true;
+        }
         if let Some(cached) = &mut probe.direct.confirmation
             && fingerprint.as_ref() == Some(&cached.refresh_fp)
             && now
                 .duration_since(cached.at.0)
                 .is_ok_and(|age| age < CONFIRMATION_TTL)
-            && local.as_ref().is_none_or(|local| {
-                local
-                    .email
-                    .as_deref()
-                    .is_some_and(|email| email.eq_ignore_ascii_case(&cached.email))
-                    && local.org_uuid.as_deref() == Some(cached.org.as_str())
-            })
+            && local
+                .as_ref()
+                .is_none_or(|local| same_identity(cached, local))
         {
             if cached.plan.eq_ignore_ascii_case(plan) {
                 // The credentials caught up: a later change away from this plan re-verifies.
@@ -498,15 +508,18 @@ impl Observation<'_> {
         } else {
             native.join(".config.json")
         };
-        let Ok(_lock) = NativeLock::acquire(
+        match NativeLock::acquire(
             &sibling(&config, ".lock"),
             CONFIG_STALE,
             Instant::now() + CONFIG_WAIT,
             self.refresh.cancel,
-        ) else {
-            return None;
-        };
-        Some(identity(self.store, self.refresh.account))
+        ) {
+            Ok(_lock) => Some(identity(self.store, self.refresh.account)),
+            // Genuine contention only: the identity is unknown, not changed.
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => None,
+            // An unsafe or unreadable lock, or cancellation: nothing is confirmed.
+            Err(_) => Some(crate::Identity::default()),
+        }
     }
 }
 
