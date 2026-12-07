@@ -17,12 +17,13 @@ use crate::status::{LastGood, details, usage_windows};
 use crate::timestamp;
 use crate::usage::{Scope, Usage, model_key, parse_quota, sanitize};
 
-const REFRESH_FENCE: Duration = Duration::from_secs(10);
-const RETRY: Duration = Duration::from_secs(60);
+pub(crate) const REFRESH_FENCE: Duration = Duration::from_secs(10);
+pub(crate) const RETRY: Duration = Duration::from_secs(60);
 pub(crate) const FRESHNESS: Duration = Duration::from_secs(300);
 const RATE_LIMIT: Duration = Duration::from_secs(900);
 const CLOCK_TOLERANCE: Duration = Duration::from_secs(120);
 const MAX_RATE_LIMIT: Duration = Duration::from_secs(366 * 24 * 3600);
+const DIRECT_STATE: &str = "claude_direct";
 const EXHAUSTED: &str = "all applicable usage headroom is exhausted";
 const RETRY_PREFIX: &str = "Claude usage probe cooling down; retry after ";
 
@@ -114,12 +115,14 @@ pub(crate) struct ProbeState {
     #[serde(default)]
     pub(crate) denials: Vec<Denial>,
     pub(crate) last_good: Option<LastGood>,
+    #[serde(skip)]
+    pub(crate) direct: crate::v2::DirectState,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
 
 impl ProbeState {
-    fn reserved(now: SystemTime) -> Self {
+    pub(crate) fn reserved(now: SystemTime) -> Self {
         Self {
             outcome: Outcome::Reserved,
             attempted_at: Stamp(now),
@@ -131,11 +134,39 @@ impl ProbeState {
             allowance_models: Vec::new(),
             denials: Vec::new(),
             last_good: None,
+            direct: Default::default(),
             extra: BTreeMap::new(),
         }
     }
 
-    fn reserve(&mut self, now: SystemTime) {
+    pub(crate) fn from_file(file: &StateV2, now: SystemTime) -> Result<Self, ()> {
+        let mut probe = match &file.probe {
+            Some(raw) => serde_json::from_value::<Self>(raw.clone()).map_err(|_| ())?,
+            None => Self::reserved(now),
+        };
+        probe.direct = Self::direct_from_file(file, now)?;
+        if file.probe.is_some() && !probe.valid(now) {
+            return Err(());
+        }
+        Ok(probe)
+    }
+
+    pub(crate) fn direct_from_file(
+        file: &StateV2,
+        now: SystemTime,
+    ) -> Result<crate::v2::DirectState, ()> {
+        let Some(raw) = file.extra.get(DIRECT_STATE) else {
+            return Ok(crate::v2::DirectState::default());
+        };
+        let direct =
+            serde_json::from_value::<crate::v2::DirectState>(raw.clone()).map_err(|_| ())?;
+        direct
+            .valid(now + CLOCK_TOLERANCE)
+            .then_some(direct)
+            .ok_or(())
+    }
+
+    pub(crate) fn reserve(&mut self, now: SystemTime) {
         self.attempted_at = Stamp(now);
         self.next_probe_at = Stamp(now + RETRY);
         if self.outcome != Outcome::Auth {
@@ -145,7 +176,7 @@ impl ProbeState {
         self.denials.retain(|denial| denial.active(now));
     }
 
-    fn valid(&self, now: SystemTime) -> bool {
+    pub(crate) fn valid(&self, now: SystemTime) -> bool {
         if self.attempted_at.0 > now + CLOCK_TOLERANCE
             || self
                 .last_good
@@ -337,10 +368,10 @@ pub(crate) fn run(
             ProbeState::reserved(attempted),
         ),
         Ok(Loaded::Valid(file)) => {
-            if let Some(raw) = &file.probe {
-                match serde_json::from_value::<ProbeState>(raw.clone()) {
-                    Ok(mut state) if state.valid(attempted) => {
-                        if auth_denied(&file) {
+            if file.probe.is_some() {
+                match ProbeState::from_file(&file, attempted) {
+                    Ok(mut state) => {
+                        if auth_denied(&file) && !fate_access(&file, &state, attempted) {
                             state.outcome = Outcome::Auth;
                         }
                         if has_spent_guard(&file)
@@ -356,7 +387,9 @@ pub(crate) fn run(
                     _ => return reserve_invalid(state_io, account, file, attempted, model),
                 }
             } else {
-                let mut state = ProbeState::reserved(attempted);
+                let Ok(mut state) = ProbeState::from_file(&file, attempted) else {
+                    return reserve_invalid(state_io, account, file, attempted, model);
+                };
                 if auth_denied(&file) {
                     state.outcome = Outcome::Auth;
                     if !force || has_spent_guard(&file) {
@@ -403,7 +436,35 @@ pub(crate) fn run(
         Err(NativeProbeError::Failed(error)) => Err(error),
         Ok(payload) => Ok(payload),
     };
-    let completed = clock();
+    if payload.as_ref().is_ok_and(|value| value["error"].is_null()) {
+        state.direct.access_until = None;
+        state.direct.native_snapshot = true;
+        state.direct.identity_unconfirmed = false;
+    }
+    complete(
+        state_io,
+        account,
+        model,
+        cancel,
+        file,
+        state,
+        payload,
+        clock(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete(
+    state_io: &dyn StateIo,
+    account: &Account,
+    model: Option<ModelFamily>,
+    cancel: &Cancel,
+    file: StateV2,
+    mut state: ProbeState,
+    payload: Result<Value, ProbeFailure>,
+    completed: SystemTime,
+) -> ProbeOutcome {
+    let attempted = state.attempted_at.0;
     let mut next = state.clone();
     let mut next_file = file.clone();
     let error = match payload {
@@ -411,9 +472,13 @@ pub(crate) fn run(
             Some(classify_native_error(&payload, completed))
         }
         Ok(payload) => match sanitize(&payload, completed) {
-            Ok(projected) if state.outcome != Outcome::Auth || projected.usable => {
+            Ok(projected)
+                if projected.usable
+                    || (state.outcome != Outcome::Auth && !state.direct.verify_after_rotation) =>
+            {
                 let denials = Denial::from_usage(&projected.usage, completed);
                 if projected.usable {
+                    next.direct.verify_after_rotation = false;
                     let old_denials = std::mem::take(&mut next.denials);
                     next.merge_denials(denials, completed);
                     for denial in &mut next.denials {
@@ -478,11 +543,12 @@ pub(crate) fn run(
             Outcome::Auth
         } else {
             match error.kind {
-                ProbeFailureKind::Transport => Outcome::Transport,
                 ProbeFailureKind::RateLimit => {
                     next.next_probe_at = Stamp(error.retry_at.unwrap_or(attempted + RATE_LIMIT));
                     Outcome::RateLimit
                 }
+                _ if state.direct.verify_after_rotation => Outcome::Reserved,
+                ProbeFailureKind::Transport => Outcome::Transport,
                 ProbeFailureKind::Malformed => Outcome::Malformed,
                 ProbeFailureKind::Auth => unreachable!("auth handled above"),
             }
@@ -505,7 +571,14 @@ pub(crate) fn run(
                 outcome.quota.reason
             );
             if error.kind == ProbeFailureKind::Auth {
-                outcome.details.auth_status = Some(AuthStatus::AuthExpired);
+                outcome.details.auth_status = file
+                    .auth
+                    .as_ref()
+                    .map(|auth| auth.status)
+                    .filter(|status| {
+                        matches!(status, AuthStatus::AuthDead | AuthStatus::FateUnknown)
+                    })
+                    .or(Some(AuthStatus::AuthExpired));
             }
         }
         return outcome;
@@ -540,7 +613,7 @@ fn preserve_snapshot_extensions(next: &mut Value, old: &Value) {
     }
 }
 
-fn reserve_invalid(
+pub(crate) fn reserve_invalid(
     io: &dyn StateIo,
     account: &Account,
     mut file: StateV2,
@@ -548,6 +621,7 @@ fn reserve_invalid(
     model: Option<ModelFamily>,
 ) -> ProbeOutcome {
     let mut state = ProbeState::reserved(now);
+    state.direct = ProbeState::direct_from_file(&file, now).unwrap_or_default();
     if auth_denied(&file) {
         state.outcome = Outcome::Auth;
     }
@@ -561,17 +635,31 @@ fn reserve_invalid(
     result(account, &file, &state, now, model, false)
 }
 
-fn persist(
+pub(crate) fn persist(
     io: &dyn StateIo,
     account: &Account,
     file: &mut StateV2,
     state: &ProbeState,
 ) -> Result<(), codator_core::state::StateError> {
     file.probe = Some(serde_json::to_value(state).expect("serializable Claude probe state"));
+    store_direct(file, &state.direct);
     io.store(account, file)
 }
 
-fn auth_denied(file: &StateV2) -> bool {
+pub(crate) fn store_direct(file: &mut StateV2, direct: &crate::v2::DirectState) {
+    // Login clears the quota snapshot. Keep the provider's HTTP limits across
+    // login attempts and across daemon restarts.
+    if direct.is_empty() {
+        file.extra.remove(DIRECT_STATE);
+    } else {
+        file.extra.insert(
+            DIRECT_STATE.into(),
+            serde_json::to_value(direct).expect("serializable Claude HTTP state"),
+        );
+    }
+}
+
+pub(crate) fn auth_denied(file: &StateV2) -> bool {
     has_spent_guard(file)
         || file
             .auth
@@ -579,32 +667,55 @@ fn auth_denied(file: &StateV2) -> bool {
             .is_some_and(|auth| auth.status != AuthStatus::Ok)
 }
 
-fn has_spent_guard(file: &StateV2) -> bool {
+pub(crate) fn has_spent_guard(file: &StateV2) -> bool {
     file.auth.as_ref().is_some_and(|auth| {
         matches!(auth.status, AuthStatus::AuthDead | AuthStatus::FateUnknown)
             || auth.pending_refresh_fp.is_some()
     })
 }
 
-fn set_auth(file: &mut StateV2, status: AuthStatus, now: SystemTime) {
+fn fate_access(file: &StateV2, state: &ProbeState, now: SystemTime) -> bool {
+    file.auth.as_ref().is_some_and(|auth| {
+        auth.status == AuthStatus::FateUnknown
+            && matches!(
+                state.outcome,
+                Outcome::Usable | Outcome::Transport | Outcome::RateLimit
+            )
+            && state.subscription
+            && state.direct.access_until.is_some_and(|until| now < until.0)
+            && state
+                .observed_at
+                .is_some_and(|at| timestamp::parse(&auth.since).is_some_and(|since| at.0 >= since))
+    })
+}
+
+pub(crate) fn set_auth(file: &mut StateV2, status: AuthStatus, now: SystemTime) {
     if file.auth.as_ref().is_some_and(|auth| auth.status == status) {
         return;
     }
-    let (extra, pending_refresh_fp) = file.auth.take().map_or_else(
-        || (BTreeMap::new(), None),
-        |auth| (auth.extra, auth.pending_refresh_fp),
-    );
-    file.auth = Some(AuthState {
-        status,
+    if has_spent_guard(file) {
+        return;
+    }
+    let auth = ensure_auth(file, now);
+    auth.status = status;
+    auth.since = timestamp::format(now);
+    if status == AuthStatus::Ok {
+        auth.extra.remove("rejected_access_fp");
+    }
+}
+
+pub(crate) fn ensure_auth(file: &mut StateV2, now: SystemTime) -> &mut AuthState {
+    file.auth.get_or_insert_with(|| AuthState {
+        status: AuthStatus::Ok,
         since: timestamp::format(now),
         credential_fp: None,
         struck_fp: None,
-        pending_refresh_fp,
-        extra,
-    });
+        pending_refresh_fp: None,
+        extra: BTreeMap::new(),
+    })
 }
 
-fn result(
+pub(crate) fn result(
     account: &Account,
     file: &StateV2,
     state: &ProbeState,
@@ -613,6 +724,20 @@ fn result(
     failed: bool,
 ) -> ProbeOutcome {
     let mut quota = state.quota(now, model);
+    if has_spent_guard(file) {
+        // After a lost refresh, a later verified usage observation can prove
+        // access for an explicit launch. It cannot authorize automatic use.
+        if fate_access(file, state, now) {
+            quota.subscription = true;
+            quota.known &= !quota.eligible;
+            quota.eligible = false;
+        } else {
+            quota = Quota {
+                probe_failure: Some(ProbeFailureKind::Auth),
+                ..Quota::default()
+            };
+        }
+    }
     if let Some(kind) = quota.probe_failure {
         let reason = probe_failure_reason(account, kind);
         quota.reason = if quota.reason.is_empty() {
@@ -622,17 +747,57 @@ fn result(
         };
     }
     let mut details = details(state, now, model);
-    details.auth_status = if state.outcome == Outcome::Auth || auth_denied(file) {
-        Some(AuthStatus::AuthExpired)
-    } else {
-        file.auth.as_ref().map(|auth| auth.status)
-    };
-    ProbeOutcome {
+    details.auth_status = file.auth.as_ref().map(|auth| auth.status);
+    if state.outcome == Outcome::Auth
+        && !matches!(
+            details.auth_status,
+            Some(AuthStatus::AuthDead | AuthStatus::FateUnknown)
+        )
+    {
+        details.auth_status = Some(AuthStatus::AuthExpired);
+    }
+    if state.direct.verify_after_rotation && quota.probe_failure != Some(ProbeFailureKind::Auth) {
+        quota.subscription = false;
+        quota.eligible = false;
+    }
+    if let Some(retry) = state.direct.not_before(now) {
+        details.next_probe_at = Some(details.next_probe_at.map_or(retry, |at| at.max(retry)));
+    }
+    let mut outcome = ProbeOutcome {
         quota,
         failed,
         cancelled: false,
         details,
+    };
+    if state.direct.identity_unconfirmed
+        && outcome.quota.probe_failure != Some(ProbeFailureKind::Auth)
+    {
+        hide_unverified(&mut outcome, "Claude subscription is unconfirmed");
+        if let Some(at) = state.direct.last_attempt {
+            let retry = at.0 + RETRY;
+            outcome.details.next_probe_at = Some(
+                state
+                    .direct
+                    .not_before(now)
+                    .map_or(retry, |deadline| deadline.max(retry)),
+            );
+        }
     }
+    outcome
+}
+
+pub(crate) fn hide_unverified(outcome: &mut ProbeOutcome, reason: &str) {
+    if outcome.quota.probe_failure == Some(ProbeFailureKind::Auth) {
+        return;
+    }
+    outcome.quota.known = false;
+    outcome.quota.eligible = false;
+    outcome.quota.subscription = false;
+    outcome.quota.headroom = 0.0;
+    outcome.quota.claude_headroom = None;
+    outcome.details.windows.retain(|window| window.exhausted);
+    outcome.quota.reason = reason.into();
+    outcome.details.unavailable = Some(reason.into());
 }
 
 pub(crate) fn local_error(
@@ -655,7 +820,7 @@ pub(crate) fn local_error(
     }
 }
 
-fn cancelled(model: Option<ModelFamily>) -> ProbeOutcome {
+pub(crate) fn cancelled(model: Option<ModelFamily>) -> ProbeOutcome {
     ProbeOutcome {
         cancelled: true,
         failed: true,

@@ -10,6 +10,8 @@ publish.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 codator-core.workspace = true
+rustix.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

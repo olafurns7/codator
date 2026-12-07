@@ -1,0 +1,817 @@
+use codator_core::account::{Account, Provider};
+use codator_core::cancel::Cancel;
+use codator_core::store::{LockError, Store};
+use codator_ipc::{
+    Activation, Address, CONNECT_TIMEOUT, Client, DaemonStatus, Hello, Natives, REQUEST_TIMEOUT,
+    Reply, Request, STORE_MISMATCH, Wire,
+};
+use serde_json::{Value, json};
+use std::fs;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_codatord");
+const CODEX: &str = r#"#!/bin/sh
+for arg in "$@"; do
+    [ "$arg" = app-server ] || continue
+    if [ -f "$CODEX_HOME/slow" ]; then /bin/sleep 0.035; fi
+    printf '%s\n' "${DBUS_SESSION_BUS_ADDRESS:-unavailable}" >> "$CODEX_HOME/probes"
+    printf '%s\n' "$PPID" >> "$CODEX_HOME/probe-parents"
+    while IFS= read -r line; do
+        case "$line" in
+            *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+            *'"method":"account/read"'*) printf '%s\n' '{"id":2,"result":{"account":{"type":"chatgpt","planType":"plus","email":"codex@example.test"}}}' ;;
+            *'"method":"account/rateLimits/read"'*) printf '%s\n' '{"id":3,"result":{"ordinaryUsageAllowed":true,"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":46.25,"windowDurationMins":300,"resetsAt":4070908800},"spendControlReached":false}}}}' ;;
+        esac
+    done
+    exit 0
+done
+printf '%s\n' "$@" > "$CODEX_HOME/argv"
+exit 42
+"#;
+const CLAUDE: &str = r#"#!/bin/sh
+case "$1" in
+    --version) printf '%s\n' '2.1.290 (Claude Code)'; exit 0 ;;
+    --print)
+        printf '%s\n' "$PPID" >> "$CLAUDE_CONFIG_DIR/probe-parents"
+        while IFS= read -r line; do
+            case "$line" in
+                *'"request_id":"init-1"'*) printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"init-1","response":{}}}' ;;
+                *'"request_id":"usage-1"'*) printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"usage-1","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":10,"resets_at":"2099-01-01T00:00:00Z"},"seven_day":{"utilization":20,"resets_at":"2099-01-01T00:00:00Z"},"seven_day_sonnet":{"utilization":25,"resets_at":"2099-01-01T00:00:00Z"}}}}}' ;;
+            esac
+        done
+        exit 0 ;;
+esac
+printf '%s\n' "$@" > "$CLAUDE_CONFIG_DIR/argv"
+exit 42
+"#;
+
+struct Fixture {
+    root: tempfile::TempDir,
+    store: Store,
+    address: Address,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::new(&root.path().join("data")).unwrap();
+        for name in ["home", "runtime", "bin", "config"] {
+            let path = root.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let address = Address::new(store.root(), Some(&root.path().join("runtime"))).unwrap();
+        Self {
+            root,
+            store,
+            address,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn command(&self, executable: impl AsRef<Path>) -> Command {
+        let mut command = Command::new(executable.as_ref());
+        command
+            .env_clear()
+            .env("HOME", self.path("home"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_RUNTIME_DIR", self.path("runtime"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("PATH", "/nonexistent")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn cli(&self, binary: &Path) -> Command {
+        let mut command = self.command(binary);
+        command.env(
+            "PATH",
+            std::env::join_paths([self.path("bin"), "/usr/bin".into(), "/bin".into()]).unwrap(),
+        );
+        command.env("DBUS_SESSION_BUS_ADDRESS", "fixture-daemon-probe");
+        command
+    }
+
+    fn enroll(&self, provider: Provider) -> Account {
+        let native = self.path("bin").join(provider.as_str());
+        write_executable(
+            &native,
+            match provider {
+                Provider::Codex => CODEX,
+                Provider::Claude => CLAUDE,
+            },
+        );
+        self.store.ensure_account(provider, "work").unwrap()
+    }
+
+    fn natives(&self) -> Natives {
+        let path = |name| Some(self.path("bin").join(name)).filter(|path| path.is_file());
+        Natives {
+            codex: path("codex"),
+            claude: path("claude"),
+            base_env: vec![(
+                "DBUS_SESSION_BUS_ADDRESS".into(),
+                "fixture-daemon-probe".into(),
+            )],
+        }
+    }
+
+    fn start(&self) -> Running {
+        let daemon = Running(self.command(DAEMON).spawn().unwrap());
+        assert_eq!(self.wait_ready().pid, daemon.0.id());
+        daemon
+    }
+
+    fn activate(&self) -> (Running, UnixListener) {
+        let socket = UnixListener::bind(&self.address.socket).unwrap();
+        // The shell passes the owned listener as fd 3 and sets LISTEN_PID to its exec PID.
+        let inherited = OwnedFd::from(socket.try_clone().unwrap());
+        let daemon = Running(
+            self.command("/bin/sh")
+                .args([
+                    "-c",
+                    "LISTEN_PID=$$ LISTEN_FDS=1 exec \"$1\" 3<&0 </dev/null",
+                    "activate",
+                ])
+                .arg(DAEMON)
+                .stdin(Stdio::from(inherited))
+                .spawn()
+                .unwrap(),
+        );
+        (daemon, socket)
+    }
+
+    fn wait_ready(&self) -> DaemonStatus {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(Reply::DaemonStatus(status)) = self.call(&Request::DaemonStatus) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "codatord never became ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn call(&self, request: &Request) -> Result<Reply, codator_ipc::Error> {
+        Client::connect(
+            &self.address,
+            Instant::now() + CONNECT_TIMEOUT,
+            &Cancel::new(),
+        )?
+        .request(request, REQUEST_TIMEOUT)
+    }
+
+    fn status(&self, provider: Provider, refresh: bool) -> codator_core::status::StatusReport {
+        let reply = self
+            .call(&Request::Status {
+                provider: Some(provider),
+                model: None,
+                refresh,
+                natives: self.natives(),
+                models: Default::default(),
+            })
+            .unwrap();
+        let Reply::Status { report, .. } = reply else {
+            panic!("expected Status, got {reply:?}")
+        };
+        report
+    }
+}
+
+struct Running(Child);
+
+impl Running {
+    fn wait(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "codatord did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn write_executable(path: &Path, script: &str) {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "set -C; umask 077; printf '%s' \"$2\" > \"$1\"",
+            "fixture",
+        ])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn write_private(path: &Path, value: &Value) {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    serde_json::to_writer(file, value).unwrap();
+}
+
+fn cli_binary() -> PathBuf {
+    let path = std::env::var_os("CODATOR_GATE_CLI").map_or_else(
+        || Path::new(DAEMON).with_file_name("codator"),
+        PathBuf::from,
+    );
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut inputs = vec![workspace.join("Cargo.toml"), workspace.join("Cargo.lock")];
+    for name in [
+        "codator-cli",
+        "codator-core",
+        "codator-ipc",
+        "codator-provider-claude",
+        "codator-provider-codex",
+    ] {
+        let krate = workspace.join("crates").join(name);
+        inputs.extend([krate.join("Cargo.toml"), krate.join("src")]);
+    }
+    check_cli_binary(&path, &inputs).unwrap_or_else(|err| {
+        panic!(
+            "{}: {err}; build codator-cli for this profile before running the daemon gates",
+            path.display()
+        );
+    });
+    path
+}
+
+fn check_cli_binary(path: &Path, inputs: &[PathBuf]) -> std::io::Result<()> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(std::io::Error::other(
+            "CLI artifact is not an executable file",
+        ));
+    }
+    let built = metadata.modified()?;
+    for input in inputs {
+        check_cli_input(input, built)?;
+    }
+    Ok(())
+}
+
+fn check_cli_input(path: &Path, built: SystemTime) -> std::io::Result<()> {
+    let metadata = path.metadata()?;
+    if metadata.is_dir() {
+        for entry in path.read_dir()? {
+            check_cli_input(&entry?.path(), built)?;
+        }
+    } else if metadata.modified()? > built {
+        return Err(std::io::Error::other(format!(
+            "CLI artifact predates {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_gate_rejects_missing_and_stale_artifacts() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let binary = temp.path().join("codator");
+    let input = temp.path().join("app.rs");
+    fs::write(&input, "fixture").unwrap();
+    let sources = std::slice::from_ref(&input);
+    assert_eq!(
+        check_cli_binary(&binary, sources).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    write_executable(&binary, "#!/bin/sh\nexit 0\n");
+    let binary_file = fs::File::open(&binary).unwrap();
+    binary_file
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(60))
+        .unwrap();
+    assert!(
+        check_cli_binary(&binary, sources)
+            .unwrap_err()
+            .to_string()
+            .contains("predates")
+    );
+    fs::File::open(&input)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    check_cli_binary(&binary, sources).unwrap();
+}
+
+fn probe_parents(account: &Account) -> Vec<u32> {
+    fs::read_to_string(account.native_dir.join("probe-parents"))
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+fn assert_code(output: &Output, code: i32) {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+}
+
+fn assert_unlocked(fixture: &Fixture, account: &Account) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match fixture.store.lock(account.provider, &account.name) {
+            Ok(lock) => {
+                lock.release().unwrap();
+                return;
+            }
+            Err(LockError::Busy) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(err) => panic!("account lock: {err}"),
+        }
+    }
+}
+
+#[test]
+fn rejects_mismatched_store_and_version_and_keeps_stores_separate() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    second.enroll(Provider::Codex);
+    // Put both stores under one runtime root, as they are for a real user.
+    let second = Fixture {
+        address: Address::new(second.store.root(), Some(&first.path("runtime"))).unwrap(),
+        ..second
+    };
+    let start_second = || {
+        let daemon = Running(
+            second
+                .command(DAEMON)
+                .env("XDG_RUNTIME_DIR", first.path("runtime"))
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(second.wait_ready().pid, daemon.0.id());
+        daemon
+    };
+    let mut first_daemon = first.start();
+    let _second_daemon = start_second();
+    assert_ne!(first.address.socket, second.address.socket);
+    assert!(first.wait_ready().tracked_accounts.is_empty());
+    assert_eq!(second.wait_ready().tracked_accounts[0].account, "work");
+    for hello in [
+        Hello::new(&second.address.store_root),
+        Hello {
+            protocol_version: 1,
+            store_root: first.address.store_root.clone(),
+        },
+    ] {
+        let stream = UnixStream::connect(&first.address.socket).unwrap();
+        let mut wire = Wire::new(
+            stream,
+            Instant::now() + Duration::from_secs(2),
+            &Cancel::new(),
+        )
+        .unwrap();
+        wire.send(&hello).unwrap();
+        assert_eq!(
+            wire.receive::<Hello>().unwrap(),
+            Hello::new(&first.address.store_root)
+        );
+        assert!(
+            matches!(wire.receive::<Reply>().unwrap(), Reply::Error { code, .. } if code == STORE_MISMATCH)
+        );
+        assert!(
+            wire.receive::<Reply>().is_err(),
+            "server must close a mismatched client"
+        );
+    }
+    assert!(matches!(first.call(&Request::Stop).unwrap(), Reply::Ok));
+    first_daemon.wait();
+    assert_eq!(second.wait_ready().tracked_accounts.len(), 1);
+}
+
+#[test]
+fn singleton_recovers_stale_socket_and_socket_activation_retains_listener() {
+    let fixture = Fixture::new();
+    drop(UnixListener::bind(&fixture.address.socket).unwrap());
+    let mut daemon = fixture.start();
+    assert!(matches!(
+        fixture.wait_ready().activation,
+        Activation::Spawned
+    ));
+    let duplicate = fixture.command(DAEMON).output().unwrap();
+    assert_code(&duplicate, 0);
+    assert!(duplicate.stdout.is_empty() && duplicate.stderr.is_empty());
+    assert_eq!(fixture.wait_ready().pid, daemon.0.id());
+    assert!(matches!(fixture.call(&Request::Stop).unwrap(), Reply::Ok));
+    daemon.wait();
+    assert!(!fixture.address.socket.exists());
+
+    let (mut activated, _listener) = fixture.activate();
+    let status = fixture.wait_ready();
+    assert_eq!(status.pid, activated.0.id());
+    assert!(matches!(status.activation, Activation::SocketActivated));
+    assert!(matches!(fixture.call(&Request::Stop).unwrap(), Reply::Ok));
+    activated.wait();
+    assert!(fixture.address.socket.exists());
+}
+
+#[test]
+fn codex_probes_use_caller_paths_stay_live_and_observe_busy_profiles() {
+    let fixture = Fixture::new();
+    let account = fixture.enroll(Provider::Codex);
+    write_private(
+        &fixture.store.root().join("codatord.json"),
+        &json!({"poll":true}),
+    );
+    let _daemon = fixture.start();
+    let _ = fixture.wait_ready();
+    assert!(!account.native_dir.join("probes").exists());
+    let lock = fixture.store.lock(Provider::Codex, "work").unwrap();
+    assert_eq!(
+        fixture.status(Provider::Codex, true).accounts[0].state,
+        "busy"
+    );
+    assert!(!account.native_dir.join("probes").exists());
+    assert!(matches!(fixture.call(&Request::Select {
+        provider: Provider::Codex, model: None, account: None, exclude: vec![], natives: fixture.natives(), models: Default::default(),
+    }).unwrap(), Reply::Error { message, .. } if message == "no eligible codex accounts (work: busy)"));
+    lock.release().unwrap();
+    assert_unlocked(&fixture, &account);
+    for _ in 0..2 {
+        let report = fixture.status(Provider::Codex, false);
+        assert_eq!(report.accounts[0].headroom_percent, Some(53.75));
+        assert!(report.accounts[0].launchable);
+    }
+    assert_eq!(
+        fs::read_to_string(account.native_dir.join("probes")).unwrap(),
+        "fixture-daemon-probe\nfixture-daemon-probe\n"
+    );
+    assert_unlocked(&fixture, &account);
+    let idle = fixture
+        .store
+        .ensure_account(Provider::Codex, "alpha")
+        .unwrap();
+    // The enabled poller scans every 250 ms. A newly enrolled account has no foreground cooldown.
+    std::thread::sleep(Duration::from_millis(650));
+    assert!(
+        !idle.native_dir.join("probes").exists(),
+        "background polling probed Codex"
+    );
+    let select = |exclude| {
+        let reply = fixture
+            .call(&Request::Select {
+                provider: Provider::Codex,
+                model: None,
+                account: None,
+                exclude,
+                natives: fixture.natives(),
+                models: Default::default(),
+            })
+            .unwrap();
+        let Reply::Select { candidates } = reply else {
+            panic!("expected candidates: {reply:?}")
+        };
+        candidates
+            .into_iter()
+            .map(|candidate| candidate.account)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(select(vec![]), ["alpha", "work"]);
+    assert_eq!(select(vec!["alpha".into()]), ["work"]);
+}
+
+#[test]
+fn combined_cli_spawn_policy_disconnect_and_native_exec() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    write_executable(&fixture.path("bin/codatord"), "#!/bin/sh\nexit 93\n");
+    let account = fixture.enroll(Provider::Codex);
+    let status = |key| {
+        let mut cmd = fixture.cli(&cli);
+        if let Some(key) = key {
+            cmd.env(key, "1");
+        }
+        cmd.args(["status", "--json", "codex"]).output().unwrap()
+    };
+    for key in ["CODATOR_NO_DAEMON", "CODATOR_NO_SPAWN"] {
+        assert_code(&status(Some(key)), 0);
+        assert!(
+            !fixture.address.socket.exists(),
+            "{key} incorrectly started codatord"
+        );
+    }
+    let unit = fixture.path("config/systemd/user/codatord.socket");
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    fs::write(&unit, "[Socket]\n").unwrap();
+    assert_code(&status(None), 0);
+    assert!(
+        !fixture.address.socket.exists(),
+        "socket unit should suppress auto-spawn"
+    );
+    fs::remove_file(unit).unwrap();
+
+    let probe_count = probe_parents(&account).len();
+    let output = fixture
+        .cli(&cli)
+        .args(["codex", "--no-daemon", "a b"])
+        .output()
+        .unwrap();
+    assert_code(&output, 42);
+    assert_eq!(
+        fs::read_to_string(account.native_dir.join("argv")).unwrap(),
+        "--no-daemon\na b\n"
+    );
+    let status = fixture
+        .cli(&cli)
+        .args(["daemon", "status"])
+        .output()
+        .unwrap();
+    assert_code(&status, 0);
+    let status: DaemonStatus = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(&probe_parents(&account)[probe_count..], [status.pid]);
+    let pid = rustix::process::Pid::from_raw(i32::try_from(status.pid).unwrap()).unwrap();
+    assert_eq!(rustix::process::getpgid(Some(pid)).unwrap(), pid);
+    assert_ne!(rustix::process::getpgrp(), pid);
+    assert_eq!(status.store_root, fixture.address.store_root);
+    assert_eq!(status.tracked_accounts[0].account, "work");
+    let output = fixture.cli(&cli).args(["daemon", "stop"]).output().unwrap();
+    assert_code(&output, 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fixture.address.socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "spawned daemon did not release its socket"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn warm_claude(fixture: &Fixture, cli: &Path) -> Account {
+    let account = fixture.enroll(Provider::Claude);
+    let output = fixture
+        .cli(cli)
+        .env("CODATOR_NO_DAEMON", "1")
+        .args([
+            "status",
+            "--json",
+            "--refresh",
+            "--model",
+            "sonnet",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["accounts"][0]["launchable"], true, "{report}");
+    account
+}
+
+#[test]
+fn daemon_and_daemonless_status_are_byte_identical_for_fractional_quota() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let script = CODEX.replace("46.25", "68.1");
+    write_executable(&fixture.path("bin/codex"), &script);
+    let account = fixture
+        .store
+        .ensure_account(Provider::Codex, "work")
+        .unwrap();
+    let daemon = fixture.start();
+    let run = |daemonless| {
+        let child = fixture
+            .cli(&cli)
+            .env("CODATOR_NO_SPAWN", "1")
+            .env("CODATOR_NO_DAEMON", if daemonless { "1" } else { "0" })
+            .args(["status", "--json", "codex"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let parent = if daemonless {
+            child.id()
+        } else {
+            daemon.0.id()
+        };
+        let output = child.wait_with_output().unwrap();
+        assert_code(&output, 0);
+        (output.stdout, parent)
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut probe_count = 0;
+    loop {
+        let (remote, remote_parent) = run(false);
+        let (local, local_parent) = run(true);
+        assert_eq!(
+            &probe_parents(&account)[probe_count..],
+            [remote_parent, local_parent]
+        );
+        probe_count += 2;
+        let left: Value = serde_json::from_slice(&remote).unwrap();
+        let right: Value = serde_json::from_slice(&local).unwrap();
+        let same_timestamps = left["generated_at"] == right["generated_at"]
+            && left["accounts"][0]["observed_at"] == right["accounts"][0]["observed_at"];
+        if same_timestamps || Instant::now() >= deadline {
+            assert_eq!(left["accounts"][0]["windows"][0]["used_percent"], 68.1);
+            let remote = String::from_utf8_lossy(&remote);
+            assert!(remote.contains("31.900000000000006"), "{remote}");
+            assert_eq!(remote, String::from_utf8_lossy(&local));
+            break;
+        }
+    }
+}
+
+#[test]
+fn expired_claude_without_refresh_config_selects_and_launches_in_both_paths() {
+    let cli = cli_binary();
+    for daemonless in [true, false] {
+        let fixture = Fixture::new();
+        let account = fixture.enroll(Provider::Claude);
+        write_private(
+            &account.native_dir.join(".credentials.json"),
+            &json!({"claudeAiOauth": {
+                "accessToken":"expired-fixture-access", "refreshToken":"fixture-refresh",
+                "expiresAt": 1_000_u64, "subscriptionType":"max",
+            }}),
+        );
+        let daemon = (!daemonless).then(|| fixture.start());
+        let started = Instant::now();
+        for launch in 1..=3 {
+            let arg = format!("fixture launch {launch}");
+            let child = fixture
+                .cli(&cli)
+                .env("CODATOR_NO_SPAWN", "1")
+                .env("CODATOR_NO_DAEMON", if daemonless { "1" } else { "0" })
+                .args(["claude", "--model", "sonnet", &arg])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let expected_probe_parent = daemon
+                .as_ref()
+                .map_or_else(|| child.id(), |daemon| daemon.0.id());
+            let output = child.wait_with_output().unwrap();
+            assert_code(&output, 42);
+            assert!(String::from_utf8_lossy(&output.stderr).contains("using claude account work"));
+            if launch == 1 {
+                assert_eq!(probe_parents(&account), [expected_probe_parent]);
+            }
+            assert_eq!(
+                fs::read_to_string(account.native_dir.join("argv")).unwrap(),
+                format!("--model\nsonnet\n{arg}\n")
+            );
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(probe_parents(&account).len(), 1, "daemonless={daemonless}");
+        let credentials: Value = serde_json::from_slice(
+            &fs::read(account.native_dir.join(".credentials.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(credentials["claudeAiOauth"]["expiresAt"], 1_000_u64);
+    }
+}
+
+#[test]
+fn prepare_launch_skips_the_lock_only_when_refresh_is_disabled() {
+    let fixture = Fixture::new();
+    fixture.enroll(Provider::Claude);
+    fixture
+        .store
+        .ensure_account(Provider::Claude, "enabled")
+        .unwrap();
+    write_private(
+        &fixture.store.root().join("codatord.json"),
+        &json!({"claude_refresh":["enabled"]}),
+    );
+    let _daemon = fixture.start();
+    let _disabled = fixture.store.lock(Provider::Claude, "work").unwrap();
+    let _enabled = fixture.store.lock(Provider::Claude, "enabled").unwrap();
+    let prepare = |name: &str| {
+        fixture
+            .call(&Request::PrepareLaunch {
+                account: name.into(),
+            })
+            .unwrap()
+    };
+    assert!(matches!(prepare("work"), Reply::Ok));
+    assert!(
+        matches!(prepare("enabled"), Reply::Error { code, message } if code == "E_PREPARE" && message == "account is busy")
+    );
+}
+
+fn benchmark(name: &str, samples: usize, mut run: impl FnMut()) {
+    let mut metrics: Vec<_> = (0..samples)
+        .map(|_| {
+            let started = Instant::now();
+            run();
+            started.elapsed().as_secs_f64() * 1_000.0
+        })
+        .collect();
+    metrics.sort_by(f64::total_cmp);
+    eprintln!(
+        "{name}: n={samples}, median={:.3} ms, p95={:.3} ms",
+        metrics[samples / 2],
+        metrics[(samples * 95).div_ceil(100) - 1]
+    );
+}
+
+#[test]
+#[ignore = "release latency benchmark; build the CLI binary first"]
+fn bench_warm_status_json() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    warm_claude(&fixture, &cli);
+    let _daemon = fixture.start();
+    benchmark("warm status --json", 40, || {
+        let output = fixture
+            .cli(&cli)
+            .args(["status", "--json", "--model", "sonnet", "claude"])
+            .output()
+            .unwrap();
+        assert_code(&output, 0);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["accounts"][0]["launchable"], true);
+    });
+}
+
+#[test]
+#[ignore = "release latency benchmark; build the CLI binary first"]
+fn bench_warm_launch_to_native() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let account = warm_claude(&fixture, &cli);
+    let _daemon = fixture.start();
+    benchmark("warm launch through native exit", 40, || {
+        let output = fixture
+            .cli(&cli)
+            .args(["claude", "--model", "sonnet", "hello"])
+            .output()
+            .unwrap();
+        assert_code(&output, 42);
+    });
+    assert_eq!(
+        fs::read_to_string(account.native_dir.join("argv")).unwrap(),
+        "--model\nsonnet\nhello\n"
+    );
+}
+
+#[test]
+#[ignore = "release latency benchmark"]
+fn bench_cold_socket_activation() {
+    let mut children = Vec::new();
+    benchmark("cold socket activation through first reply", 20, || {
+        let fixture = Fixture::new();
+        let (daemon, listener) = fixture.activate();
+        assert!(matches!(
+            fixture.wait_ready().activation,
+            Activation::SocketActivated
+        ));
+        children.push((fixture, daemon, listener));
+    });
+    for (fixture, mut daemon, _listener) in children {
+        assert!(matches!(fixture.call(&Request::Stop).unwrap(), Reply::Ok));
+        daemon.wait();
+    }
+}
+
+#[test]
+#[ignore = "release latency benchmark; build the CLI binary first"]
+fn bench_refresh_wait() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let account = fixture.enroll(Provider::Codex);
+    fs::write(account.native_dir.join("slow"), "").unwrap();
+    let _daemon = fixture.start();
+    benchmark("refresh wait (35 ms mock native probe)", 20, || {
+        let output = fixture
+            .cli(&cli)
+            .args(["status", "--json", "--refresh", "codex"])
+            .output()
+            .unwrap();
+        assert_code(&output, 0);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["accounts"][0]["launchable"], true);
+    });
+}
+
+#[cfg(all(feature = "test-endpoints", debug_assertions))]
+#[path = "support/http_gate.rs"]
+mod http_gate;

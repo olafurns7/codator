@@ -1,0 +1,16 @@
+[Unit]
+Description=Codator daemon socket
+
+[Socket]
+# Replace STORE_HASH with the first 12 lowercase hex digits of SHA-256 over the
+# canonical store root, excluding the trailing newline. For the default store:
+#   printf '%s' "$(realpath "$HOME/.local/share/codator")" | sha256sum | cut -c1-12
+# For a custom XDG_DATA_HOME, hash the canonical $XDG_DATA_HOME/codator and
+# configure the same XDG_DATA_HOME in the service and in caller environments.
+ListenStream=%t/codator/codatord-STORE_HASH.sock
+DirectoryMode=0700
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

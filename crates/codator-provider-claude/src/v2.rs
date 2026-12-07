@@ -1,17 +1,33 @@
-//! Phase 2 (`codatord`) Claude provider API: direct usage observation and the single-writer
-//! OAuth refresh (contract §5 Phase 2, §6). Signatures are the frozen Phase 2 seam
-//! (`phase2-seams.md`); the bodies in this lead stub fail closed until W5 replaces them.
+//! Claude usage observation and single-writer OAuth refresh for the daemon.
+
+mod direct;
+mod http;
+pub(crate) mod locks;
+mod refresh;
+
+pub(crate) use direct::DirectState;
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use codator_core::account::Account;
+use codator_core::account::{Account, Provider};
 use codator_core::cancel::Cancel;
+use codator_core::failure::{ProbeFailure, ProbeFailureKind};
 use codator_core::quota::ModelFamily;
-use codator_core::state::StateIo;
+use codator_core::state::{AuthStatus, StateIo, StateV2};
 use codator_core::status::ProbeOutcome;
 use codator_core::store::Store;
+
+use crate::native::NativeProbeError;
+use crate::probe_state::{
+    Outcome, ProbeState, REFRESH_FENCE, RETRY, Stamp, auth_denied, cancelled, complete,
+    has_spent_guard, hide_unverified, local_error, persist, reserve_invalid, result, store_direct,
+};
+use crate::setup::native_dir;
+
+use direct::{Observation, Reading};
+use refresh::{Credentials, FRESHEN, Refresh, Refreshed, reconcile_auth};
 
 /// Token, usage and profile endpoints. Release builds only ever use [`Endpoints::production`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +47,7 @@ impl Endpoints {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
     pub retry_after: Option<String>,
@@ -44,7 +60,9 @@ pub enum HttpError {
     BeforeSend,
     /// The request may have reached the server; the response was lost.
     LostAfterSend,
+    /// Timed out before transmission.
     Timeout,
+    /// Cancelled before transmission.
     Cancelled,
 }
 
@@ -68,28 +86,6 @@ pub trait Http: Send + Sync {
 /// Real HTTP client (W5: ureq + rustls/ring, 1 MiB response cap).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UreqHttp;
-
-impl Http for UreqHttp {
-    fn get(
-        &self,
-        _url: &str,
-        _bearer: &str,
-        _deadline: Instant,
-        _cancel: &Cancel,
-    ) -> Result<HttpResponse, HttpError> {
-        Err(HttpError::BeforeSend)
-    }
-
-    fn post_form_json(
-        &self,
-        _url: &str,
-        _body: &serde_json::Value,
-        _deadline: Instant,
-        _cancel: &Cancel,
-    ) -> Result<HttpResponse, HttpError> {
-        Err(HttpError::BeforeSend)
-    }
-}
 
 /// Per-account daemon policy from `<store>/codatord.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,47 +131,332 @@ pub fn observe(
 /// spent-generation guard applies.
 #[allow(clippy::too_many_arguments)]
 pub fn observe_with_native(
-    _store: &Store,
-    _state: &dyn StateIo,
-    _account: &Account,
-    _model: Option<ModelFamily>,
-    _force: bool,
-    _policy: &Policy,
-    _http: &dyn Http,
-    _ep: &Endpoints,
-    _now: SystemTime,
-    _cancel: &Cancel,
-    _native: Option<&Path>,
-    _base: &[(OsString, OsString)],
+    store: &Store,
+    state: &dyn StateIo,
+    account: &Account,
+    model: Option<ModelFamily>,
+    force: bool,
+    policy: &Policy,
+    http: &dyn Http,
+    ep: &Endpoints,
+    now: SystemTime,
+    cancel: &Cancel,
+    native: Option<&Path>,
+    base: &[(OsString, OsString)],
 ) -> ProbeOutcome {
-    ProbeOutcome {
-        failed: true,
-        ..ProbeOutcome::default()
+    if cancel.is_cancelled() {
+        return cancelled(model);
     }
+    let started = Instant::now();
+    let fail = |reason: &str| local_error(reason, "local usage snapshot is unavailable", model);
+    let native_dir = match native_dir(store, account) {
+        Ok(dir) => dir,
+        Err(reason) => return fail(&reason),
+    };
+    let account_dir = match store.account_dir(account) {
+        Ok(dir) => dir,
+        Err(_) => return fail("Claude account directory is unavailable"),
+    };
+    let mut file = match refresh::load(state, account) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            return reserve_invalid(state, account, StateV2::new(Provider::Claude), now, model);
+        }
+        Err(reason) => return fail(&reason),
+    };
+
+    let was_auth = auth_denied(&file);
+    if policy.refresh_enabled
+        && file
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.pending_refresh_fp.is_some())
+    {
+        if let Err(reason) = recover(store, state, account, now) {
+            return fail(&reason);
+        }
+        match refresh::load(state, account) {
+            Ok(Some(reconciled)) => file = reconciled,
+            Ok(None) => return fail("Claude local usage state became invalid"),
+            Err(reason) => return fail(&reason),
+        }
+    }
+    let disk = match Credentials::read(&native_dir) {
+        Ok(disk) => disk,
+        Err(reason) => return fail(&reason),
+    };
+    if reconcile_auth(&mut file, disk.as_ref(), None, now, true)
+        && let Err(reason) = refresh::save(state, account, &file)
+    {
+        return fail(&reason);
+    }
+
+    let auth = file.auth.as_ref().map(|auth| auth.status);
+    let had_probe = file.probe.is_some();
+    let Ok(mut probe) = ProbeState::from_file(&file, now) else {
+        return reserve_invalid(state, account, file, now, model);
+    };
+    let credentials_expired = disk.as_ref().is_none_or(|disk| !disk.has_live_access(now));
+    let can_use_native = native.is_some() && !policy.refresh_enabled;
+    let before_expiry = probe.direct.access_until;
+    probe.direct.sync_access(&file, disk.as_ref());
+    let cleared_auth = (was_auth || probe.outcome == Outcome::Auth) && auth == Some(AuthStatus::Ok);
+    if auth == Some(AuthStatus::AuthExpired) || auth == Some(AuthStatus::AuthDead) {
+        probe.outcome = Outcome::Auth;
+    } else if cleared_auth && probe.outcome == Outcome::Auth {
+        probe.outcome = Outcome::Reserved;
+        probe.direct.verify_after_rotation = true;
+    }
+
+    let last_attempt = probe
+        .direct
+        .last_attempt
+        .or(had_probe.then_some(probe.attempted_at));
+    let hard_fence = last_attempt.is_some_and(|at| now < at.0 + REFRESH_FENCE);
+    let expired_snapshot = credentials_expired
+        && matches!(probe.outcome, Outcome::Usable | Outcome::Unknown)
+        && (policy.refresh_enabled || (native.is_some() && !probe.direct.native_snapshot))
+        && !has_spent_guard(&file);
+    let rotation_retry_due = probe.direct.verify_after_rotation
+        && file
+            .auth
+            .as_ref()
+            .and_then(|auth| crate::timestamp::parse(&auth.since))
+            .is_some_and(|since| last_attempt.is_none_or(|attempt| since > attempt.0));
+    let ordinary_fence = if probe.direct.identity_unconfirmed {
+        last_attempt.is_some_and(|at| now < at.0 + RETRY)
+    } else {
+        had_probe && now < probe.next_probe_at.0
+    };
+    if auth == Some(AuthStatus::AuthDead)
+        || (!force && probe.outcome == Outcome::Auth && auth != Some(AuthStatus::FateUnknown))
+        || hard_fence
+        || (!force && !cleared_auth && !expired_snapshot && !rotation_retry_due && ordinary_fence)
+        || probe.direct.not_before(now).is_some()
+    {
+        if before_expiry != probe.direct.access_until || cleared_auth {
+            if cleared_auth {
+                if persist(state, account, &mut file, &probe).is_err() {
+                    return fail("Claude usage state could not be updated");
+                }
+            } else {
+                store_direct(&mut file, &probe.direct);
+                if let Err(reason) = refresh::save(state, account, &file) {
+                    return fail(&reason);
+                }
+            }
+        }
+        let expired = credentials_expired && !(can_use_native && probe.direct.native_snapshot);
+        return direct_result(account, &file, &probe, now, model, expired);
+    }
+
+    let mut previous = probe.clone();
+    probe.reserve(now);
+    probe.direct.last_attempt = Some(Stamp(now));
+    if persist(state, account, &mut file, &probe).is_err() {
+        return fail("Claude usage cooldown could not be recorded");
+    }
+    let observation = Observation {
+        store,
+        refresh: Refresh {
+            native: &native_dir,
+            account_dir: &account_dir,
+            account,
+            state,
+            http,
+            token_url: &ep.token,
+            cancel,
+        },
+        endpoints: ep,
+        native,
+        base,
+        refresh_enabled: policy.refresh_enabled,
+        now,
+        started,
+    };
+    let reading = observation.usage(&mut file, &mut probe, disk);
+    let completed = now + started.elapsed();
+    let payload = match reading {
+        Ok(Reading::Snapshot(payload)) => Ok(payload),
+        Ok(reading @ (Reading::Retain | Reading::Unconfirmed)) => {
+            if matches!(reading, Reading::Unconfirmed) {
+                probe.direct.identity_unconfirmed = true;
+            }
+            // A skipped follow-up must keep the last snapshot. Keep a newly
+            // encountered auth denial instead of restoring an old allowance.
+            if probe.outcome != Outcome::Auth {
+                previous.direct = probe.direct;
+                probe = previous;
+            }
+            if persist(state, account, &mut file, &probe).is_err() {
+                return fail("Claude usage state could not be updated");
+            }
+            let expired = credentials_expired
+                && !(can_use_native && probe.direct.native_snapshot)
+                && probe
+                    .direct
+                    .access_until
+                    .is_none_or(|until| until.0 <= completed);
+            return direct_result(account, &file, &probe, completed, model, expired);
+        }
+        Err(NativeProbeError::Failed(error)) => Err(error),
+        Err(NativeProbeError::Cancelled) => return cancelled(model),
+    };
+    complete(
+        state, account, model, cancel, file, probe, payload, completed,
+    )
+}
+
+fn direct_result(
+    account: &Account,
+    file: &StateV2,
+    probe: &ProbeState,
+    now: SystemTime,
+    model: Option<ModelFamily>,
+    credentials_expired: bool,
+) -> ProbeOutcome {
+    let mut outcome = result(account, file, probe, now, model, false);
+    if credentials_expired {
+        hide_unverified(
+            &mut outcome,
+            "Claude access token is unavailable or expired",
+        );
+    }
+    outcome
 }
 
 /// Caller holds the account `.lock`. Proactive pre-launch refresh check (§6.1).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_launch(
-    _store: &Store,
-    _state: &dyn StateIo,
-    _account: &Account,
-    _policy: &Policy,
-    _http: &dyn Http,
-    _ep: &Endpoints,
-    _now: SystemTime,
-    _cancel: &Cancel,
+    store: &Store,
+    state: &dyn StateIo,
+    account: &Account,
+    policy: &Policy,
+    http: &dyn Http,
+    ep: &Endpoints,
+    now: SystemTime,
+    cancel: &Cancel,
 ) -> Result<(), String> {
-    Ok(())
+    if !policy.refresh_enabled || cancel.is_cancelled() {
+        return Ok(());
+    }
+    let native = native_dir(store, account)?;
+    let dir = store
+        .account_dir(account)
+        .map_err(|_| "Claude account directory is unavailable")?;
+    let Some(mut file) = refresh::load(state, account)? else {
+        return Err("Claude local usage state is invalid".into());
+    };
+    let guard_before = refresh_guard(&file);
+    if file
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.pending_refresh_fp.is_some())
+    {
+        recover(store, state, account, now)?;
+        file = refresh::load(state, account)?.ok_or("Claude local usage state is invalid")?;
+    }
+    let disk = Credentials::read(&native)?;
+    if reconcile_auth(&mut file, disk.as_ref(), None, now, true) {
+        refresh::save(state, account, &file)?;
+    }
+    if let Some(guard) = refresh_guard(&file)
+        && Some(guard) != guard_before
+    {
+        return Err("Claude refresh has no confirmed successor".into());
+    }
+    if !disk
+        .as_ref()
+        .and_then(Credentials::expires)
+        .is_some_and(|expires| expires <= now + FRESHEN)
+    {
+        return Ok(());
+    }
+    let mut limits =
+        ProbeState::direct_from_file(&file, now).map_err(|_| "Claude usage limits are invalid")?;
+    if limits.rate_limit_until(now).is_some() {
+        return Ok(());
+    }
+    let refresh = Refresh {
+        native: &native,
+        account_dir: &dir,
+        account,
+        state,
+        http,
+        token_url: &ep.token,
+        cancel,
+    };
+    let started = Instant::now();
+    match refresh.run(&mut file, None, now)? {
+        Refreshed::Failure(failure) => {
+            if failure.kind == ProbeFailureKind::RateLimit {
+                limits.set_rate_limit(now + started.elapsed(), &failure);
+                store_direct(&mut file, &limits);
+                refresh::save(state, account, &file)?;
+            }
+            Err(match failure.kind {
+                ProbeFailureKind::Auth => "Claude refresh token was rejected",
+                ProbeFailureKind::RateLimit => "Claude token refresh was rate limited",
+                _ => "Claude token refresh failed",
+            }
+            .into())
+        }
+        Refreshed::Skipped if has_spent_guard(&file) && refresh_guard(&file) != guard_before => {
+            Err("Claude refresh has no confirmed successor".into())
+        }
+        Refreshed::Access(disk) => {
+            limits.sync_access(&file, Some(&disk));
+            store_direct(&mut file, &limits);
+            refresh::save(state, account, &file)
+        }
+        Refreshed::Skipped => Ok(()),
+    }
 }
 
 /// Caller holds the account `.lock`. Startup reconciliation of `pending_refresh_fp` and
 /// `.unclaimed-<uuid>.json` stashes (§6.4, §6.6).
 pub fn recover(
-    _store: &Store,
-    _state: &dyn StateIo,
-    _account: &Account,
-    _now: SystemTime,
+    store: &Store,
+    state: &dyn StateIo,
+    account: &Account,
+    now: SystemTime,
 ) -> Result<(), String> {
-    Ok(())
+    refresh::recover(store, state, account, now)
 }
+
+fn refresh_guard(file: &StateV2) -> Option<(AuthStatus, Option<String>, Option<String>)> {
+    file.auth
+        .as_ref()
+        .filter(|_| has_spent_guard(file))
+        .map(|auth| {
+            (
+                auth.status,
+                auth.struck_fp.clone(),
+                auth.pending_refresh_fp.clone(),
+            )
+        })
+}
+
+fn rate_limit(retry_after: Option<&str>, now: SystemTime) -> ProbeFailure {
+    const YEAR: Duration = Duration::from_secs(365 * 86400);
+    let retry = retry_after.map(str::trim).and_then(|value| {
+        if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            value.parse::<u64>().ok().map(Duration::from_secs)
+        } else {
+            let at = httpdate::parse_http_date(value).ok()?;
+            at.duration_since(now).ok().filter(|wait| !wait.is_zero())
+        }
+    });
+    let wait = match retry {
+        Some(wait) if wait.is_zero() => Duration::from_secs(300),
+        Some(wait) if wait <= YEAR => wait + Duration::from_secs(900),
+        _ => Duration::from_secs(900),
+    };
+    ProbeFailure {
+        kind: ProbeFailureKind::RateLimit,
+        retry_at: Some(now + wait),
+    }
+}
+
+#[cfg(test)]
+mod tests;

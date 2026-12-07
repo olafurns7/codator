@@ -1,0 +1,8 @@
+[Unit]
+Description=Codator daemon
+Requires=codatord.socket
+
+[Service]
+ExecStart=%h/.local/bin/codatord
+# Set this for a custom store and substitute its hash in codatord.socket.
+# Environment=XDG_DATA_HOME=/absolute/path/to/data

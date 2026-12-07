@@ -11,6 +11,7 @@ pub const USAGE: &str = "Usage:
   codator mcp share
   codator doctor [codex|claude]
   codator status [--json] [--refresh] [--model MODEL] [codex|claude]
+  codator daemon status|stop
   codator codex [--account NAME] [native arguments]
   codator claude [--account NAME] [native arguments]
   codator --help
@@ -44,6 +45,9 @@ pub enum Invocation {
         args: Vec<OsString>,
     },
     Status(StatusOptions),
+    Daemon {
+        stop: bool,
+    },
     McpShare,
     McpLogin(McpInvocation),
 }
@@ -99,10 +103,12 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, String> {
             _ => Err("doctor accepts only codex or claude".into()),
         },
         Some("mcp") => parse_mcp(args),
-        Some("daemon" | "snapshot") => Err(format!(
-            "{} is unavailable in Phase 1",
-            command.to_string_lossy()
-        )),
+        Some("daemon") => match args {
+            [mode] if mode == "status" => Ok(Invocation::Daemon { stop: false }),
+            [mode] if mode == "stop" => Ok(Invocation::Daemon { stop: true }),
+            _ => Err("daemon accepts only status or stop".into()),
+        },
+        Some("snapshot") => Err("snapshot is unavailable until Phase 3".into()),
         Some(name) if Provider::parse(name).is_some() => {
             let provider = Provider::parse(name).unwrap();
             let (name, args) = if args.first().is_some_and(|arg| arg == "--account") {
@@ -146,7 +152,7 @@ fn parse_status(args: &[OsString]) -> Result<StatusOptions, String> {
                     .ok_or("--model needs one recognized model family or model id")?;
                 options.model = Some(model);
             }
-            Some("--watch") => return Err("status --watch is unavailable in Phase 1".into()),
+            Some("--watch") => return Err("status --watch is unavailable until Phase 3".into()),
             Some(name) if options.provider.is_none() && Provider::parse(name).is_some() => {
                 options.provider = Provider::parse(name);
             }

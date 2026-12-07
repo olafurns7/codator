@@ -160,6 +160,7 @@ impl Fixture {
             .env("PATH", path)
             .env("HOME", &self.home)
             .env("XDG_DATA_HOME", &self.data)
+            .env("CODATOR_NO_DAEMON", "1")
             .env("CAPTURE_PREFIX", self.root.join("native"));
         command
     }
@@ -782,7 +783,7 @@ fn usage_errors_return_two_before_opening_the_store() {
         &["status", "--json", "--json"][..],
         &["status", "--unexpected"][..],
         &["status", "claude", "codex"][..],
-        &["daemon", "status"][..],
+        &["daemon", "other"][..],
         &["snapshot", "export"][..],
         &["mcp", "login"][..],
         &["unknown"][..],
@@ -1363,4 +1364,93 @@ fi
     fs::write(work.native_dir.join(".oauth-complete"), "").unwrap();
     assert!(login.wait().success());
     assert_lock_released(&fix.store, Provider::Codex, "work");
+}
+
+#[test]
+fn lost_prepare_reply_reconciles_a_spent_token_under_the_account_lock() {
+    use codator_core::cancel::Cancel;
+    use codator_ipc::{Address, Hello, LaunchCandidate, QuotaSummary, Reply, Request, Wire};
+    use std::os::unix::net::UnixListener;
+
+    let fix = Fixture::new();
+    let account = fix.account(Provider::Claude, "work");
+    let address = Address::new(fix.store.root(), None).unwrap();
+    let server = UnixListener::bind(&address.socket).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let request = || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = loop {
+            match server.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(err) => panic!("mock daemon accept: {err}"),
+            }
+        };
+        let mut wire = Wire::new(stream, deadline, &Cancel::new()).unwrap();
+        assert_eq!(
+            wire.receive::<Hello>().unwrap(),
+            Hello::new(&address.store_root)
+        );
+        wire.send(&Hello::new(&address.store_root)).unwrap();
+        (wire.receive::<Request>().unwrap(), wire)
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (select, mut wire) = request();
+            assert!(matches!(
+                select,
+                Request::Select {
+                    provider: Provider::Claude,
+                    ..
+                }
+            ));
+            wire.send(&Reply::Select {
+                candidates: vec![LaunchCandidate {
+                    account: account.name.clone(),
+                    native_dir: account.native_dir.clone(),
+                    quota: QuotaSummary {
+                        known: true,
+                        on_credits: false,
+                        headroom_percent: Some(50.0),
+                    },
+                }],
+            })
+            .unwrap();
+            drop(wire);
+            let (prepare, _wire) = request();
+            assert!(matches!(prepare, Request::PrepareLaunch { account } if account == "work"));
+            let _lock = fix.store.lock(Provider::Claude, "work").unwrap();
+            let mut state = StateV2::new(Provider::Claude);
+            state.auth = Some(AuthState {
+                status: AuthStatus::Ok,
+                since: "2026-01-01T00:00:00Z".into(),
+                credential_fp: None,
+                struck_fp: None,
+                pending_refresh_fp: Some("fixture-pending".into()),
+                extra: Default::default(),
+            });
+            fix.store.state_io().store(&account, &state).unwrap();
+            // Drop the flock and disconnect before sending PrepareLaunch's reply.
+        });
+        let output = fix
+            .command(&["claude", "--account", "work", "--model", "sonnet"])
+            .env_remove("CODATOR_NO_DAEMON")
+            .env("CODATOR_NO_SPAWN", "1")
+            .output()
+            .unwrap();
+        assert_code(&output, 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("cannot verify Claude refresh outcome"),
+            "{output:?}"
+        );
+        assert!(!account.native_dir.join(".probe-count").exists());
+        assert!(!fix.root.join("native.argv").exists());
+    });
+    assert_lock_released(&fix.store, Provider::Claude, "work");
 }

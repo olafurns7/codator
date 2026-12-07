@@ -32,7 +32,7 @@ struct Config {
     values: ConfigValues,
 }
 
-fn native_dir(store: &Store, account: &Account) -> Result<Dir, String> {
+pub(crate) fn native_dir(store: &Store, account: &Account) -> Result<Dir, String> {
     if account.provider != Provider::Claude || !account.native_dir.is_absolute() {
         return Err("Claude account profile is unavailable".into());
     }
