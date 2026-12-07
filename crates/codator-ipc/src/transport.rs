@@ -1,7 +1,11 @@
-use crate::{Address, Hello, Reply, Request, STORE_MISMATCH};
+#[cfg(target_os = "linux")]
+use crate::Hello;
+use crate::{Address, Reply, Request, STORE_MISMATCH};
 use codator_core::cancel::Cancel;
 use rustix::event::{PollFd, PollFlags, poll};
+#[cfg(target_os = "linux")]
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+#[cfg(target_os = "linux")]
 use rustix::process::geteuid;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -90,6 +94,7 @@ impl Write for DeadlineStream {
 pub struct Wire(BufReader<DeadlineStream>);
 
 impl Wire {
+    #[cfg(target_os = "linux")]
     pub fn new(stream: UnixStream, deadline: Instant, cancel: &Cancel) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         Ok(Self(BufReader::new(DeadlineStream {
@@ -97,6 +102,11 @@ impl Wire {
             deadline,
             cancel: cancel.clone(),
         })))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn new(_: UnixStream, _: Instant, _: &Cancel) -> io::Result<Self> {
+        Err(crate::unsupported_platform())
     }
 
     pub fn set_deadline(&mut self, deadline: Instant) {
@@ -131,6 +141,7 @@ impl Wire {
 pub struct Client(Wire);
 
 impl Client {
+    #[cfg(target_os = "linux")]
     pub fn connect(address: &Address, deadline: Instant, cancel: &Cancel) -> Result<Self, Error> {
         let socket =
             SocketAddrUnix::new(&address.socket).map_err(|err| Error::Connect(err.into()))?;
@@ -166,6 +177,11 @@ impl Client {
             return Err(Error::StoreMismatch);
         }
         Ok(Self(wire))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn connect(_: &Address, _: Instant, _: &Cancel) -> Result<Self, Error> {
+        Err(Error::Connect(crate::unsupported_platform()))
     }
 
     pub fn request(mut self, request: &Request, timeout: Duration) -> Result<Reply, Error> {

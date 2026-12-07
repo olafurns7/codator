@@ -10,8 +10,10 @@ publish.workspace = true
 test-endpoints = []
 
 [dependencies]
-codator-core.workspace = true
 codator-ipc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+codator-core.workspace = true
 codator-cli = { path = "../codator-cli" }
 codator-provider-claude.workspace = true
 codator-provider-codex.workspace = true
@@ -19,7 +21,7 @@ rustix.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true
 
 [lints]

@@ -21,6 +21,14 @@ use std::path::{Path, PathBuf};
 pub const PROTOCOL_VERSION: u32 = 2;
 pub const STORE_MISMATCH: &str = "E_STORE_MISMATCH";
 
+#[cfg(not(target_os = "linux"))]
+pub fn unsupported_platform() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "codatord is unsupported on this platform",
+    )
+}
+
 #[derive(Debug)]
 pub struct Address {
     pub store_root: PathBuf,
@@ -30,9 +38,15 @@ pub struct Address {
 }
 
 impl Address {
+    #[cfg(target_os = "linux")]
     pub fn from_env(store: &Path) -> io::Result<Self> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         Self::new(store, runtime.as_deref())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn from_env(_: &Path) -> io::Result<Self> {
+        Err(unsupported_platform())
     }
 
     pub fn new(store: &Path, runtime: Option<&Path>) -> io::Result<Self> {

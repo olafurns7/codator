@@ -1366,6 +1366,7 @@ fi
     assert_lock_released(&fix.store, Provider::Codex, "work");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn lost_prepare_reply_reconciles_a_spent_token_under_the_account_lock() {
     use codator_core::cancel::Cancel;

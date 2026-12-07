@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use codator_core::cancel::Cancel;
 use codator_ipc::{
     Address, CONNECT_TIMEOUT, Client, Error, Hello, LaunchCandidate, MAX_FRAME, QuotaSummary,

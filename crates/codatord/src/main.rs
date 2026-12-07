@@ -1,30 +1,45 @@
 //! The per-store Codator daemon.
 
+#[cfg(target_os = "linux")]
 mod accounts;
+#[cfg(target_os = "linux")]
 mod listener;
 
-use accounts::Accounts;
-use codator_cli::status_report::timestamp;
-use codator_core::account::{Provider, valid_label};
-use codator_core::cancel::Cancel;
-use codator_core::fsutil::open_path_root;
-use codator_core::quota::ModelFamily;
-use codator_core::store::Store;
-use codator_ipc::{
-    Address, CONNECT_TIMEOUT, Config, DaemonStatus, Hello, REQUEST_TIMEOUT, Reply, Request,
-    RowPresentation, STORE_MISMATCH, TrackedAccount, Wire, try_lock,
-};
-use rustix::event::{PollFd, PollFlags, poll};
-use rustix::net::sockopt::socket_peercred;
-use rustix::process::geteuid;
-use std::io;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(target_os = "linux")]
+use {
+    accounts::Accounts,
+    codator_cli::status_report::timestamp,
+    codator_core::{
+        account::{Provider, valid_label},
+        cancel::Cancel,
+        fsutil::open_path_root,
+        quota::ModelFamily,
+        store::Store,
+    },
+    codator_ipc::{
+        Address, CONNECT_TIMEOUT, Config, DaemonStatus, Hello, REQUEST_TIMEOUT, Reply, Request,
+        RowPresentation, STORE_MISMATCH, TrackedAccount, Wire, try_lock,
+    },
+    rustix::{
+        event::{PollFd, PollFlags, poll},
+        net::sockopt::socket_peercred,
+        process::geteuid,
+    },
+    std::{
+        io,
+        os::unix::net::{UnixListener, UnixStream},
+        thread,
+        time::{Duration, Instant, SystemTime},
+    },
+};
+
+#[cfg(target_os = "linux")]
 const MAX_CONNECTIONS: usize = 64;
+#[cfg(target_os = "linux")]
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+#[cfg(target_os = "linux")]
 const TICK: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
@@ -37,8 +52,14 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    Err(codator_ipc::unsupported_platform().into())
+}
+
 // The short-lived launcher lets the CLI reap its child before the CLI execs a long-lived native.
 // The serving process starts its own session before opening the store or accepting connections.
+#[cfg(target_os = "linux")]
 fn spawn_session() -> io::Result<()> {
     std::process::Command::new(std::env::current_exe()?)
         .arg("--session")
@@ -46,6 +67,7 @@ fn spawn_session() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args_os()
         .nth(1)
@@ -122,11 +144,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn idle_expired(socket_activated: bool, polling: bool, idle: Duration) -> bool {
     !socket_activated && !polling && idle >= IDLE_TIMEOUT
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn only_spawned_daemons_without_polling_expire_when_idle() {
     assert!(!idle_expired(
@@ -139,6 +162,7 @@ fn only_spawned_daemons_without_polling_expire_when_idle() {
     assert!(!idle_expired(true, false, IDLE_TIMEOUT));
 }
 
+#[cfg(target_os = "linux")]
 fn accept(socket: &UnixListener) -> io::Result<Option<UnixStream>> {
     let tick = TICK.try_into().unwrap();
     match poll(&mut [PollFd::new(socket, PollFlags::IN)], Some(&tick)) {
@@ -154,6 +178,7 @@ fn accept(socket: &UnixListener) -> io::Result<Option<UnixStream>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn handle(
     stream: UnixStream,
     accounts: &Accounts,
@@ -259,6 +284,7 @@ fn handle(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn error(code: &str, message: impl Into<String>) -> Reply {
     Reply::Error {
         code: code.into(),

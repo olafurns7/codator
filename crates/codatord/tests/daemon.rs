@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use codator_core::account::{Account, Provider};
 use codator_core::cancel::Cancel;
 use codator_core::store::{LockError, Store};
