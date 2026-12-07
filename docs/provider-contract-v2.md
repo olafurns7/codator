@@ -279,8 +279,9 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
 - Probe environments are the Go allow-lists (`claudeProbeEnv`, `codexProbeEnv`, including D-Bus variables
   for native credential-store discovery).
 - `shareConfig` (`share.go`) and `mcp share` (`mcp_share.go`, `expectedVersion` writes, content checks even
-  when links are unchanged) are ported unchanged. Ordinary launches warn and continue when sharing fails;
-  native `mcp` commands fail.
+  when links are unchanged) are ported unchanged. A `shareConfig` failure always warns and launch continues
+  (`shareConfigForSession`). An `mcp share` failure warns and continues for ordinary launches but fails a
+  launch whose native arguments (before any `--`) include `mcp`.
 - `codatord` never resolves native binaries, `shareConfig` paths, model hints or environments from its own
   `PATH`, `HOME` or working directory. The CLI does those and execs.
 
