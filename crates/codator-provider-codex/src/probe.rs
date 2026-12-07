@@ -47,6 +47,47 @@ struct Identity {
     plan_type: Option<String>,
 }
 
+fn read_account(
+    path: &std::path::Path,
+    account: &Account,
+    base: &[(std::ffi::OsString, std::ffi::OsString)],
+    deadline: Instant,
+    cancel: &Cancel,
+) -> Result<(Rpc, Value), RpcError> {
+    check_deadline(deadline, cancel)?;
+    let mut rpc = Rpc::start(
+        probe_command(path, &probe_args())
+            .env_clear()
+            .envs(probe_env(&account.native_dir, base))
+            .current_dir(&account.native_dir),
+    )
+    .map_err(|_| RpcError::Io)?;
+    rpc.request(
+        "initialize",
+        1,
+        Some(json!({
+            "clientInfo": {"name": "codator", "title": "Codator", "version": "0.1.0"},
+            "capabilities": {"experimentalApi": false, "requestAttestation": false},
+        })),
+        deadline,
+        cancel,
+    )?;
+    rpc.send("initialized", None, Some(json!({})), deadline, cancel)?;
+    let result = rpc.request(
+        "account/read",
+        2,
+        Some(json!({"refreshToken": false})),
+        deadline,
+        cancel,
+    )?;
+    Ok((rpc, result))
+}
+
+fn read_usage(rpc: &mut Rpc, deadline: Instant, cancel: &Cancel) -> Result<Usage, RpcError> {
+    rpc.request("account/rateLimits/read", 3, None, deadline, cancel)
+        .and_then(|result| Usage::deserialize(result).map_err(|_| RpcError::Malformed))
+}
+
 fn probe_native(
     path: &std::path::Path,
     account: &Account,
@@ -54,36 +95,7 @@ fn probe_native(
     deadline: Instant,
     cancel: &Cancel,
 ) -> ProbeOutcome {
-    let identity = (|| -> Result<_, RpcError> {
-        check_deadline(deadline, cancel)?;
-        let mut rpc = Rpc::start(
-            probe_command(path, &probe_args())
-                .env_clear()
-                .envs(probe_env(&account.native_dir, base))
-                .current_dir(&account.native_dir),
-        )
-        .map_err(|_| RpcError::Io)?;
-        rpc.request(
-            "initialize",
-            1,
-            Some(json!({
-                "clientInfo": {"name": "codator", "title": "Codator", "version": "0.1.0"},
-                "capabilities": {"experimentalApi": false, "requestAttestation": false},
-            })),
-            deadline,
-            cancel,
-        )?;
-        rpc.send("initialized", None, Some(json!({})), deadline, cancel)?;
-        let result = rpc.request(
-            "account/read",
-            2,
-            Some(json!({"refreshToken": false})),
-            deadline,
-            cancel,
-        )?;
-        Ok((rpc, result))
-    })();
-    let (mut rpc, result) = match identity {
+    let (mut rpc, result) = match read_account(path, account, base, deadline, cancel) {
         Ok(result) => result,
         Err(err) => {
             return failure(
@@ -129,9 +141,7 @@ fn probe_native(
             ..Quota::default()
         }
     } else {
-        let usage = rpc
-            .request("account/rateLimits/read", 3, None, deadline, cancel)
-            .and_then(|result| Usage::deserialize(result).map_err(|_| RpcError::Malformed));
+        let usage = read_usage(&mut rpc, deadline, cancel);
         let now = SystemTime::now();
         match usage {
             Ok(usage) => usage.quota(email, now),
@@ -157,6 +167,41 @@ fn probe_native(
         },
         ..ProbeOutcome::default()
     }
+}
+
+pub struct SnapshotMetrics {
+    pub observed_at: SystemTime,
+    pub windows: Vec<(f64, Option<SystemTime>)>,
+}
+
+/// Read the live ChatGPT identity and optionally its usable window metrics using the isolated
+/// app-server. The Phase 1 response provides only an email, with no organization identifier.
+/// The caller checks the profile directory and holds the account lock when reading usage.
+pub fn snapshot_account(
+    account: &Account,
+    metrics: bool,
+    cancel: &Cancel,
+) -> Option<(String, Option<SnapshotMetrics>)> {
+    let path = find_native(Provider::Codex).ok()?;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let (mut rpc, result) = read_account(&path, account, &current_env(), deadline, cancel).ok()?;
+    let identity = Identity::deserialize(result.get("account")?).ok()?;
+    if identity.kind.as_deref() != Some("chatgpt") {
+        return None;
+    }
+    let email = identity.email?;
+    let observation = if metrics && subscription_plan(identity.plan_type.as_deref().unwrap_or("")) {
+        read_usage(&mut rpc, deadline, cancel).ok().map(|usage| {
+            let observed_at = SystemTime::now();
+            SnapshotMetrics {
+                observed_at,
+                windows: usage.snapshot_metrics(observed_at),
+            }
+        })
+    } else {
+        None
+    };
+    Some((email, observation))
 }
 
 fn failure(

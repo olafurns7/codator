@@ -9,13 +9,14 @@ use codator_core::failure::{
 use codator_core::quota::{ModelFamily, Quota};
 use codator_core::state::{AuthState, AuthStatus, Loaded, StateIo, StateV2};
 use codator_core::status::{AccountDetails, ProbeOutcome};
+use codator_core::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::native::NativeProbeError;
 use crate::status::{LastGood, details, usage_windows};
 use crate::timestamp;
-use crate::usage::{Scope, Usage, model_key, parse_quota, sanitize};
+use crate::usage::{MODEL_CHOICES, Scope, Usage, model_key, parse_quota, sanitize};
 
 pub(crate) const REFRESH_FENCE: Duration = Duration::from_secs(10);
 pub(crate) const RETRY: Duration = Duration::from_secs(60);
@@ -264,7 +265,23 @@ impl ProbeState {
         }
     }
 
-    fn quota(&self, now: SystemTime, model: Option<ModelFamily>) -> Quota {
+    pub(crate) fn with_imported(&self, usage: Usage, observed: Stamp, until: Stamp) -> Self {
+        Self {
+            outcome: Outcome::Usable,
+            observed_at: Some(observed),
+            next_probe_at: until,
+            subscription: true,
+            subscription_until: Some(until),
+            snapshot: Some(serde_json::to_value(usage).expect("serializable Claude windows")),
+            allowance_models: MODEL_CHOICES
+                .into_iter()
+                .map(|model| model_key(model).into())
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn quota(&self, now: SystemTime, model: Option<ModelFamily>) -> Quota {
         if self.outcome == Outcome::Auth {
             return Quota {
                 probe_failure: Some(ProbeFailureKind::Auth),
@@ -349,7 +366,9 @@ pub(crate) fn fresh(observed: SystemTime, now: SystemTime) -> bool {
         .is_ok_and(|age| age < FRESHNESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    store: Option<&Store>,
     state_io: &dyn StateIo,
     account: &Account,
     model: Option<ModelFamily>,
@@ -368,36 +387,36 @@ pub(crate) fn run(
             ProbeState::reserved(attempted),
         ),
         Ok(Loaded::Valid(file)) => {
+            let Ok(mut state) = ProbeState::from_file(&file, attempted) else {
+                return reserve_invalid(state_io, account, file, attempted, model);
+            };
+            if !force
+                && let Some(store) = store
+                && let Some(imported) =
+                    crate::snapshot::cached(store, account, &file, &state, attempted, model)
+            {
+                return imported;
+            }
             if file.probe.is_some() {
-                match ProbeState::from_file(&file, attempted) {
-                    Ok(mut state) => {
-                        if auth_denied(&file) && !fate_access(&file, &state, attempted) {
-                            state.outcome = Outcome::Auth;
-                        }
-                        if has_spent_guard(&file)
-                            || (!force
-                                && (state.outcome == Outcome::Auth
-                                    || attempted < state.next_probe_at.0))
-                            || force && attempted < state.attempted_at.0 + REFRESH_FENCE
-                        {
-                            return result(account, &file, &state, attempted, model, false);
-                        }
-                        (file, state)
-                    }
-                    _ => return reserve_invalid(state_io, account, file, attempted, model),
+                if auth_denied(&file) && !fate_access(&file, &state, attempted) {
+                    state.outcome = Outcome::Auth;
+                }
+                if has_spent_guard(&file)
+                    || (!force
+                        && (state.outcome == Outcome::Auth || attempted < state.next_probe_at.0))
+                    || force && attempted < state.attempted_at.0 + REFRESH_FENCE
+                {
+                    return result(account, &file, &state, attempted, model, false);
                 }
             } else {
-                let Ok(mut state) = ProbeState::from_file(&file, attempted) else {
-                    return reserve_invalid(state_io, account, file, attempted, model);
-                };
                 if auth_denied(&file) {
                     state.outcome = Outcome::Auth;
                     if !force || has_spent_guard(&file) {
                         return result(account, &file, &state, attempted, model, false);
                     }
                 }
-                (file, state)
             }
+            (file, state)
         }
         Ok(Loaded::Invalid) => {
             return reserve_invalid(

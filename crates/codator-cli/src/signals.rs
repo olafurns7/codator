@@ -8,14 +8,15 @@ pub struct Signals {
 }
 
 impl Signals {
-    pub fn listen() -> Result<Self, String> {
+    pub fn listen(watch: bool) -> Result<Self, String> {
         let mut scope = Self {
             cancel: Cancel::new(),
             registrations: Vec::new(),
         };
         let ignored = inherited_ignored_signals();
         for signal in [SIGINT, SIGTERM, SIGHUP] {
-            if ignored & (1 << (signal - 1)) != 0 {
+            if ignored & (1 << (signal - 1)) != 0 && !(watch && matches!(signal, SIGINT | SIGTERM))
+            {
                 continue;
             }
             let id = flag::register(signal, scope.cancel.flag())

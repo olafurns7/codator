@@ -779,12 +779,17 @@ fn usage_errors_return_two_before_opening_the_store() {
         &["status", "--model", "unknown"][..],
         &["status", "--model", "opus", "--model", "sonnet"][..],
         &["status", "--watch", "--model", "opus"][..],
-        &["status", "--watch"][..],
+        &["status", "--watch", "--json"][..],
+        &["status", "claude", "--refresh", "--watch"][..],
+        &["status", "--watch", "--watch"][..],
         &["status", "--json", "--json"][..],
         &["status", "--unexpected"][..],
         &["status", "claude", "codex"][..],
         &["daemon", "other"][..],
-        &["snapshot", "export"][..],
+        &["snapshot", "export", "extra"][..],
+        &["snapshot", "import"][..],
+        &["snapshot", "import", "file", "--hold"][..],
+        &["snapshot", "import", "file", "--hold", "-1"][..],
         &["mcp", "login"][..],
         &["unknown"][..],
     ] {
@@ -1454,4 +1459,533 @@ fn lost_prepare_reply_reconciles_a_spent_token_under_the_account_lock() {
         assert!(!fix.root.join("native.argv").exists());
     });
     assert_lock_released(&fix.store, Provider::Claude, "work");
+}
+
+fn snapshot_time(at: std::time::SystemTime) -> String {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    OffsetDateTime::from(at).format(&Rfc3339).unwrap()
+}
+
+fn claude_snapshot_account(fix: &Fixture, name: &str, email: &str, org_uuid: &str) -> Account {
+    let account = fix.account(Provider::Claude, name);
+    write_private(
+        &account.native_dir.join(".config.json"),
+        &json!({"hasCompletedOnboarding": true,
+                "oauthAccount": {"emailAddress": email, "organizationUuid": org_uuid},
+                "fixtureToken": "synthetic-token-never-export"})
+        .to_string(),
+    );
+    account
+}
+
+fn snapshot_row(
+    email: &str,
+    observed: std::time::SystemTime,
+    resets: std::time::SystemTime,
+) -> Value {
+    json!({
+        "provider": "claude",
+        "identity": {"email": email, "org_uuid": "test-org"},
+        "observed_at": snapshot_time(observed),
+        "resets_at": snapshot_time(resets),
+        "windows": [
+            {"kind": "session", "used_percent": 20.0, "resets_at": snapshot_time(resets)},
+            {"kind": "fable", "used_percent": 20.0, "resets_at": snapshot_time(resets)}
+        ]
+    })
+}
+
+fn snapshot_file(fix: &Fixture, rows: Vec<Value>) -> PathBuf {
+    let path = fix.root.join("snapshot.json");
+    fs::write(
+        &path,
+        json!({"schema_version": 1, "accounts": rows}).to_string(),
+    )
+    .unwrap();
+    path
+}
+
+fn snapshot_import(fix: &Fixture, path: &Path, hold: Option<&str>) -> Output {
+    let mut command = fix.command(&["snapshot", "import"]);
+    command.arg(path);
+    if let Some(hold) = hold {
+        command.args(["--hold", hold]);
+    }
+    command.output().unwrap()
+}
+
+fn snapshot_state(account: &Account) -> Value {
+    serde_json::from_slice(&fs::read(account.account_dir.join("state-v2.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn snapshot_round_trips_claude_and_codex_by_identity() {
+    let source = Fixture::new();
+    claude_snapshot_account(
+        &source,
+        "source-private-label",
+        "person@example.test",
+        "test-org",
+    );
+    source.account(Provider::Claude, "no-identity");
+    source.account(Provider::Codex, "source-codex-private-label");
+    source.report(&["status", "--json", "claude"]);
+    claude_snapshot_account(
+        &source,
+        "no-observation",
+        "missing@example.test",
+        "test-org",
+    );
+
+    let output = source.command(&["snapshot", "export"]).output().unwrap();
+    assert_code(&output, 0);
+    assert!(output.stderr.is_empty());
+    let json = String::from_utf8(output.stdout).unwrap();
+    for secret in [
+        "source-private-label",
+        "source-codex-private-label",
+        "synthetic-token-never-export",
+        source.root.to_str().unwrap(),
+        "no-observation",
+        "no-identity",
+        "\"label\"",
+        "\"auth\"",
+        "\"denials\"",
+    ] {
+        assert!(!json.contains(secret), "{secret} appeared in {json}");
+    }
+    let payload: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(payload["schema_version"], 1);
+    let rows = payload["accounts"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0]["identity"],
+        json!({"email": "codex@example.test", "org_uuid": null})
+    );
+    assert_eq!(
+        rows[1]["identity"],
+        json!({"email": "person@example.test", "org_uuid": "test-org"})
+    );
+
+    let dest = Fixture::new();
+    let claude = claude_snapshot_account(
+        &dest,
+        "other-local-label",
+        "person@example.test",
+        "test-org",
+    );
+    write_private(
+        &claude.native_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh"}}"#,
+    );
+    let codex = dest.account(Provider::Codex, "other-codex-local-label");
+    let path = dest.root.join("source-snapshot.json");
+    fs::write(&path, json).unwrap();
+    let imported = snapshot_import(&dest, &path, None);
+    assert_code(&imported, 0);
+    assert_eq!(String::from_utf8(imported.stdout).unwrap(), "imported 2\n");
+
+    for (account, row) in [(&codex, &rows[0]), (&claude, &rows[1])] {
+        let state = snapshot_state(account);
+        assert_eq!(state["imported_snapshot"]["row"], *row);
+        assert!(state.get("auth").is_none());
+        assert!(state.get("probe").is_none());
+    }
+    let repeated = snapshot_import(&dest, &path, None);
+    assert_code(&repeated, 0);
+    assert_eq!(
+        String::from_utf8(repeated.stdout).unwrap(),
+        "imported 0\nskipped:not_newer 2\n"
+    );
+
+    let status = dest.report(&["status", "--json", "--model", "sonnet", "claude"]);
+    let row = &status["accounts"][0];
+    assert_eq!(
+        row["windows"][0]["used_percent"],
+        rows[1]["windows"][0]["used_percent"]
+    );
+    assert_eq!(row["launchable"], true);
+    assert!(!claude.native_dir.join(".probe-count").exists());
+    let launch = dest
+        .command(&["claude", "--model", "sonnet"])
+        .output()
+        .unwrap();
+    assert_code(&launch, 0);
+    assert_eq!(dest.native_args(), ["--model", "sonnet"]);
+    assert!(!claude.native_dir.join(".probe-count").exists());
+    assert!(snapshot_state(&claude).get("probe").is_none());
+}
+
+fn codex_snapshot_row() -> Value {
+    let now = std::time::SystemTime::now();
+    json!({
+        "provider": "codex",
+        "identity": {"email": "codex@example.test", "org_uuid": null},
+        "observed_at": snapshot_time(now - Duration::from_secs(1)),
+        "resets_at": snapshot_time(now + Duration::from_secs(600)),
+        "windows": [
+            {"used_percent": 10.0, "resets_at": snapshot_time(now + Duration::from_secs(600))}
+        ]
+    })
+}
+
+#[test]
+fn fresh_codex_import_does_not_override_exhausted_live_selection() {
+    let fix = Fixture::new();
+    let account = fix.account(Provider::Codex, "exhausted");
+    let path = snapshot_file(&fix, vec![codex_snapshot_row()]);
+    assert_code(&snapshot_import(&fix, &path, None), 0);
+    assert!(snapshot_state(&account).get("imported_snapshot").is_some());
+    let probes = account.native_dir.join(".probe-count");
+    write_private(&probes, "");
+    let launch = fix.command(&["codex"]).output().unwrap();
+    assert_code(&launch, 1);
+    assert!(
+        String::from_utf8(launch.stderr)
+            .unwrap()
+            .contains("no eligible codex accounts")
+    );
+    assert_eq!(fs::read_to_string(probes).unwrap(), "probe\n");
+    assert!(!fix.root.join("native.ready").exists());
+}
+
+#[test]
+fn snapshot_import_skips_busy_codex_before_starting_native() {
+    let fix = Fixture::new();
+    let account = fix.account(Provider::Codex, "busy");
+    let probes = account.native_dir.join(".probe-count");
+    write_private(&probes, "prior probe\n");
+    let _lock = fix.store.lock(account.provider, &account.name).unwrap();
+    let path = snapshot_file(&fix, vec![codex_snapshot_row()]);
+
+    let output = snapshot_import(&fix, &path, None);
+    assert_code(&output, 0);
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("skipped:busy 1\n")
+    );
+    assert_eq!(fs::read_to_string(probes).unwrap(), "prior probe\n");
+    assert!(!account.account_dir.join("state-v2.json").exists());
+}
+
+#[test]
+fn snapshot_import_reports_unmatched_duplicate_older_and_busy_accounts() {
+    let fix = Fixture::new();
+    claude_snapshot_account(&fix, "duplicate-a", "duplicate@example.test", "test-org");
+    claude_snapshot_account(&fix, "duplicate-b", "duplicate@example.test", "test-org");
+    let other_org = claude_snapshot_account(&fix, "other-org", "unknown@example.test", "other-org");
+    let older =
+        claude_snapshot_account(&fix, "has-current-quota", "older@example.test", "test-org");
+    let busy = claude_snapshot_account(&fix, "busy-local", "busy@example.test", "test-org");
+    let now = std::time::SystemTime::now();
+    let before = now - Duration::from_secs(30);
+    let resets = now + Duration::from_secs(600);
+    fix.report(&["status", "--json", "claude"]);
+    let older_state = fs::read(older.account_dir.join("state-v2.json")).unwrap();
+    let other_state = fs::read(other_org.account_dir.join("state-v2.json")).unwrap();
+    let busy_state = fs::read(busy.account_dir.join("state-v2.json")).unwrap();
+    let lock = fix.store.lock(busy.provider, &busy.name).unwrap();
+
+    let rows = ["unknown", "duplicate", "older", "busy"]
+        .map(|local| snapshot_row(&format!("{local}@example.test"), before, resets));
+    let path = snapshot_file(&fix, rows.into());
+    let output = snapshot_import(&fix, &path, None);
+    assert_code(&output, 0);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "imported 0\nrejected:duplicate_identity 1\nskipped:busy 1\nskipped:not_newer 1\nskipped:unknown_identity 1\n"
+    );
+    assert!(matches!(
+        fix.store.lock(busy.provider, &busy.name),
+        Err(LockError::Busy)
+    ));
+    drop(lock);
+    for (account, original) in [
+        (older, older_state),
+        (other_org, other_state),
+        (busy, busy_state),
+    ] {
+        assert_eq!(
+            fs::read(account.account_dir.join("state-v2.json")).unwrap(),
+            original
+        );
+    }
+    assert_eq!(fix.store.accounts(Provider::Claude).unwrap().len(), 5);
+}
+
+#[test]
+fn snapshot_import_preserves_auth_reservations_denials_and_extensions() {
+    let fix = Fixture::new();
+    let now = std::time::SystemTime::now();
+    let observed = now - Duration::from_secs(1);
+    let resets = now + Duration::from_secs(600);
+    let mut rows = Vec::new();
+    let mut before = Vec::new();
+    for (name, status) in [
+        ("dead", Some(AuthStatus::AuthDead)),
+        ("unknown", Some(AuthStatus::FateUnknown)),
+        ("reserved", None),
+        ("normal", Some(AuthStatus::Ok)),
+    ] {
+        let email = format!("{name}@example.test");
+        let account = claude_snapshot_account(&fix, name, &email, "test-org");
+        rows.push(snapshot_row(&email, observed, resets));
+        let mut state = StateV2::new(Provider::Claude);
+        state.auth = status.map(|status| AuthState {
+            status,
+            since: snapshot_time(now),
+            credential_fp: Some("local-fingerprint".into()),
+            struck_fp: (status == AuthStatus::AuthDead).then(|| "local-struck".into()),
+            pending_refresh_fp: (status == AuthStatus::FateUnknown).then(|| "local-pending".into()),
+            extra: Default::default(),
+        });
+        state.probe = Some(json!({
+            "outcome": if status.is_none() { "reserved" } else { "transport" },
+            "attempted_at": snapshot_time(now - Duration::from_secs(2)),
+            "next_probe_at": snapshot_time(now + Duration::from_secs(58)),
+            "observed_at": null,
+            "denials": [{"scope": "all", "until": snapshot_time(resets), "observed_at": snapshot_time(observed)}],
+            "provider_extension": {"preserved": true}
+        }));
+        state
+            .extra
+            .insert("claude_direct".into(), json!({"local_only": true}));
+        let _lock = fix.store.lock(account.provider, &account.name).unwrap();
+        fix.store.state_io().store(&account, &state).unwrap();
+        before.push((
+            account.clone(),
+            fs::read(account.account_dir.join("state-v2.json")).unwrap(),
+        ));
+    }
+    let path = snapshot_file(&fix, rows);
+    let output = snapshot_import(&fix, &path, None);
+    assert_code(&output, 0);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "imported 1\nrejected:auth_guard 2\nskipped:reserved 1\n"
+    );
+    let (normal, normal_before) = before.pop().unwrap();
+    let mut current = snapshot_state(&normal);
+    current
+        .as_object_mut()
+        .unwrap()
+        .remove("imported_snapshot")
+        .unwrap();
+    assert_eq!(
+        current,
+        serde_json::from_slice::<Value>(&normal_before).unwrap()
+    );
+    for (account, original) in before {
+        assert_eq!(
+            fs::read(account.account_dir.join("state-v2.json")).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn snapshot_import_validates_every_row_before_writing() {
+    let fix = Fixture::new();
+    let account = claude_snapshot_account(&fix, "local", "person@example.test", "test-org");
+    let now = std::time::SystemTime::now();
+    let row = snapshot_row(
+        "person@example.test",
+        now - Duration::from_secs(1),
+        now + Duration::from_secs(600),
+    );
+    let mut bad = row.clone();
+    bad["windows"][0]["used_percent"] = 101.into();
+    let path = snapshot_file(&fix, vec![row, bad]);
+    let output = snapshot_import(&fix, &path, None);
+    assert_code(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("invalid snapshot row 2")
+    );
+    assert!(!account.account_dir.join("state-v2.json").exists());
+    assert!(!account.account_dir.join(".lock").exists());
+}
+
+#[test]
+fn snapshot_import_accepts_small_clock_skew_and_rejects_far_future_observations() {
+    let fix = Fixture::new();
+    let account = claude_snapshot_account(&fix, "local", "person@example.test", "test-org");
+    let now = std::time::SystemTime::now();
+    let resets = now + Duration::from_secs(600);
+    let far = snapshot_row(
+        "person@example.test",
+        now + Duration::from_secs(300),
+        resets,
+    );
+    let path = snapshot_file(&fix, vec![far]);
+    let rejected = snapshot_import(&fix, &path, None);
+    assert_code(&rejected, 1);
+    assert!(
+        String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("unusable observation")
+    );
+    assert!(!account.account_dir.join("state-v2.json").exists());
+    assert!(!account.account_dir.join(".lock").exists());
+
+    let near = snapshot_row("person@example.test", now + Duration::from_secs(60), resets);
+    let path = snapshot_file(&fix, vec![near.clone()]);
+    let accepted = snapshot_import(&fix, &path, None);
+    assert_code(&accepted, 0);
+    assert_eq!(String::from_utf8(accepted.stdout).unwrap(), "imported 1\n");
+    assert_eq!(snapshot_state(&account)["imported_snapshot"]["row"], near);
+}
+
+#[test]
+fn snapshot_import_rejects_duplicate_rows_before_writing() {
+    let fix = Fixture::new();
+    let account = claude_snapshot_account(&fix, "local", "person@example.test", "test-org");
+    let now = std::time::SystemTime::now();
+    let resets = now + Duration::from_secs(600);
+    let first = snapshot_row("person@example.test", now - Duration::from_secs(5), resets);
+    let duplicate = snapshot_row("person@example.test", now - Duration::from_secs(1), resets);
+    let path = snapshot_file(&fix, vec![first, duplicate]);
+    let rejected = snapshot_import(&fix, &path, None);
+    assert_code(&rejected, 1);
+    assert!(
+        String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("invalid snapshot row 2 (duplicate identity)")
+    );
+    assert!(!account.account_dir.join("state-v2.json").exists());
+    assert!(!account.account_dir.join(".lock").exists());
+}
+
+#[test]
+fn snapshot_import_bounds_input_at_one_mibibyte() {
+    let fix = Fixture::new();
+    let account = claude_snapshot_account(&fix, "local", "person@example.test", "test-org");
+    let now = std::time::SystemTime::now();
+    let row = snapshot_row(
+        "person@example.test",
+        now - Duration::from_secs(1),
+        now + Duration::from_secs(600),
+    );
+    let path = snapshot_file(&fix, vec![row]);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.resize(1024 * 1024 + 1, b' ');
+    fs::write(&path, &bytes).unwrap();
+    let rejected = snapshot_import(&fix, &path, None);
+    assert_code(&rejected, 1);
+    assert!(
+        String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("snapshot exceeds 1 MiB")
+    );
+    assert!(!account.account_dir.join("state-v2.json").exists());
+    assert!(!account.account_dir.join(".lock").exists());
+
+    bytes.pop();
+    fs::write(&path, &bytes).unwrap();
+    assert_code(&snapshot_import(&fix, &path, None), 0);
+    assert!(account.account_dir.join("state-v2.json").exists());
+}
+
+#[test]
+fn snapshot_import_rejects_fifo_without_waiting_for_a_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::io::Read;
+
+    let fix = Fixture::new();
+    let account = claude_snapshot_account(&fix, "local", "person@example.test", "test-org");
+    let pipe = fix.root.join("snapshot.fifo");
+    mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+    let mut child = Running::start(fix.command(&["snapshot", "import"]).arg(pipe));
+    assert_eq!(child.wait().code(), Some(1));
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("snapshot must be a regular file"),
+        "{stderr}"
+    );
+    assert!(!account.account_dir.join("state-v2.json").exists());
+    assert!(!account.account_dir.join(".lock").exists());
+}
+
+#[test]
+fn snapshot_import_clamps_freshness_to_observation_hold_and_reset() {
+    let fix = Fixture::new();
+    let observed = std::time::SystemTime::now() - Duration::from_secs(2);
+    for (name, hold, reset, expected) in [
+        ("default", None, 1000, 300),
+        ("max", Some("18446744073709551615"), 1000, 300),
+        ("hold", Some("20"), 1000, 20),
+        ("reset", Some("480"), 16, 16),
+        ("zero", Some("0"), 1000, 0),
+    ] {
+        let email = format!("{name}@example.test");
+        let account = claude_snapshot_account(&fix, name, &email, "test-org");
+        let resets = observed + Duration::from_secs(reset);
+        let mut row = snapshot_row(&email, observed, resets);
+        row["windows"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "kind": "weekly",
+                "used_percent": 27.0,
+                "resets_at": snapshot_time(observed + Duration::from_secs(1100))
+            }),
+        );
+        let path = snapshot_file(&fix, vec![row.clone()]);
+        let output = snapshot_import(&fix, &path, hold);
+        assert_code(&output, 0);
+        let state = snapshot_state(&account);
+        assert_eq!(state["imported_snapshot"]["row"], row);
+        assert_eq!(
+            state["imported_snapshot"]["fresh_until"],
+            snapshot_time(observed + Duration::from_secs(expected))
+        );
+    }
+}
+
+#[test]
+fn watch_redraws_without_ansi_when_piped_and_exits_on_signals() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc::channel;
+
+    let fix = Fixture::new();
+    for signal in [Signal::INT, Signal::TERM] {
+        let start = Instant::now();
+        let mut child = Running::start(&mut fix.command(&["status", "--watch", "claude"]));
+        let stdout = child.0.stdout.take().unwrap();
+        let (lines, output) = channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if lines.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = start + Duration::from_secs(8);
+        let mut panels = 0;
+        let expected = if signal == Signal::INT { 2 } else { 1 };
+        while panels < expected {
+            let line = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            assert!(!line.contains('\x1b'), "watch wrote ANSI to a pipe: {line}");
+            if line.contains("no accounts") {
+                panels += 1;
+            }
+        }
+        if expected == 2 {
+            assert!(start.elapsed() >= Duration::from_secs(5));
+        }
+        child.signal(signal);
+        assert_eq!(child.wait().code(), Some(0));
+        reader.join().unwrap();
+    }
 }

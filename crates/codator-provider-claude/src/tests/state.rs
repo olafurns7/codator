@@ -36,6 +36,7 @@ fn step(
     result: Result<Value, ProbeFailure>,
 ) -> ProbeOutcome {
     run(
+        None,
         io,
         account,
         model,
@@ -54,6 +55,7 @@ fn cached(
     force: bool,
 ) -> ProbeOutcome {
     run(
+        None,
         io,
         account,
         model,
@@ -422,6 +424,7 @@ fn probe_scores_resets_when_native_completes() {
     payload["rate_limits"]["five_hour"] =
         json!({"utilization":80,"resets_at":crate::timestamp::format(now()+secs(1))});
     let result = run(
+        None,
         &io,
         &account,
         None,
@@ -458,7 +461,7 @@ fn cancelled_probe_keeps_durable_reservation_and_existing_auth() {
             );
         }
         let cancel = Cancel::new();
-        let outcome = run(&io, &account, None, auth, &cancel, now, || {
+        let outcome = run(None, &io, &account, None, auth, &cancel, now, || {
             let state = raw(&io, &account);
             assert_eq!(
                 state["probe"]["outcome"],
@@ -499,7 +502,7 @@ fn completed_exhaustion_and_auth_reply_are_persisted_before_returning_cancelled(
     ] {
         let io = MemoryStateIo::default();
         let cancel = Cancel::new();
-        let outcome = run(&io, &account, Some(Opus), false, &cancel, now, || {
+        let outcome = run(None, &io, &account, Some(Opus), false, &cancel, now, || {
             cancel.cancel();
             reply
         });
@@ -568,10 +571,19 @@ fn failed_state_writes_fail_closed_and_keep_reservation_deadline() {
         ),
     ] {
         io.remove(&account).unwrap();
-        let result = run(&io, &account, None, false, &Cancel::new(), now, || {
-            *io.fail_store.lock().unwrap() = Some(ErrorKind::PermissionDenied);
-            Ok(response)
-        });
+        let result = run(
+            None,
+            &io,
+            &account,
+            None,
+            false,
+            &Cancel::new(),
+            now,
+            || {
+                *io.fail_store.lock().unwrap() = Some(ErrorKind::PermissionDenied);
+                Ok(response)
+            },
+        );
         assert!(!can_launch_explicit(&result.quota));
         assert_eq!(result.details.next_probe_at, Some(now() + secs(60)));
         assert!(
@@ -771,6 +783,7 @@ fn failed_denial_write_keeps_original_subscription_expiry() {
         json!({"five_hour":{"utilization":100,"resets_at":RESET},"model_scoped":vec![json!({});129]}),
     );
     let out = run(
+        None,
         &io,
         &account,
         Some(Sonnet),
@@ -807,6 +820,7 @@ fn stale_reservation_shows_denial_without_reviving_snapshot() {
     let after = now() + secs(420);
     let cancel = Cancel::new();
     let interrupted = run(
+        None,
         &io,
         &account,
         Some(Opus),
