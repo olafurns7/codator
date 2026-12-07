@@ -1,8 +1,13 @@
 # Provider contract v2 (Rust)
 
 Contract v2 governs the Rust rewrite (`crates/`). It replaces `docs/provider-contract.md` once the Rust
-binary is cut over. Until cutover the Go binary stays installed and keeps the v1 contract. The two can run
-side by side on one store because they share only the native login directories and the account `.lock`.
+binary is cut over. Until cutover the Go binary stays installed as the active selector and keeps the v1
+contract. Before cutover the Rust binary runs only against disposable stores and fixtures, or read-only on
+the live store (no probes that spawn native CLIs, no state writes). The two selectors share the native
+login directories, the account `.lock` and `<store>/codex-mcp-shared.json` (Go's format and version field,
+kept byte-compatible). Neither selector sees the other's usage state, so switching the active selector
+(cutover or rollback) deletes the other selector's state files and runs `status --refresh` before the
+first launch.
 
 Codator has one user, so v2 is a clean break for Codator's own state and JSON output. It keeps every
 native login directory and every native argument exactly as they are today.
@@ -27,7 +32,8 @@ Source anchors such as `app.go:435` refer to the Go implementation at `336e7ca`.
    `codator codex --no-daemon …` reaches Codex unchanged.
 5. **Raw provider bodies, tokens and credential bytes never appear** in output, diagnostics, logs or
    Codator state. State and output carry only fixed cause/fix text, failure classes, timestamps, sanitized
-   usage numbers and SHA-256 fingerprints of tokens.
+   usage numbers and SHA-256 fingerprints of tokens. The one exception is the Phase 2 refresh
+   coordinator's private credential files (`.credentials.json.prev`, `.unclaimed-<uuid>.json`, §6).
 6. **Codex credentials are native-owned in Phases 1–2.** Codator never writes Codex `auth.json` or keyring
    entries, and never asks `app-server` to refresh (`refreshToken: false`, `codex.go:201`).
 
@@ -51,10 +57,11 @@ codator --help
   appear once, before or after the provider, and combines with `--json` and `--refresh`. It is refused with
   `--watch`. A command that is not yet built in the current phase is a usage error (exit 2).
 - **Argv[0] dispatch:** when the binary is invoked as `codex` or `claude` (basename of argv[0]) it behaves
-  as `codator codex …` / `codator claude …` (`main.go:12-20`). Shims are hard links, copies or symlinks
-  whose *own* name is the provider. The installed binary is a real file named `codator`, never a symlink to
-  a differently named file, because native lookup skips any candidate that resolves to a file named
-  `codator` (`process.go:87-90`).
+  as `codator codex …` / `codator claude …` (`main.go:12-20`). The only supported shim layout is a
+  provider-named **symlink** whose target resolves to the real file named `codator` (`install.sh:211`).
+  The installed binary is a real file named `codator`, never a symlink to a differently named file. Copies
+  or hard links named `codex`/`claude` are unsupported: native lookup cannot tell them from the native
+  CLI after the binary is replaced.
 - **Native info bypass:** a launch whose first native argument is Codex `-h|--help|-V|--version` or Claude
   `-h|--help|-v|--version` execs the native CLI with the filtered environment and no account
   (`app.go:63-75`). Only the first argument counts.
@@ -70,7 +77,11 @@ codator --help
 
 ## 3. Locks and exec
 
-Lock order, outermost first. A holder never takes an earlier lock while holding a later one.
+Lock order for one account operation, outermost first. A holder never takes an earlier lock while holding
+a later one. **Exception — sharing runs first and separately:** `shareConfig` and `mcp share` run before
+the launch/login account lock is taken (`app.go:100-115,316-328`). `mcp share` holds
+`<store>/.codex-mcp-shared.lock` and, under it, takes each dirty profile's account `.lock` non-blocking
+to check and write that profile, skipping busy profiles (`mcp_share.go:454-459,575-605`).
 
 1. **`<store>/<provider>/<name>/.lock`** — `flock(LOCK_EX|LOCK_NB)`, file mode 0600, created `O_EXCL` if
    absent and refused if it is not a private regular file. `EWOULDBLOCK` means *busy*: automatic selection
@@ -84,7 +95,7 @@ Lock order, outermost first. A holder never takes an earlier lock while holding 
    - `codatord` (Phase 2) takes this lock non-blocking around every probe, refresh and state write, and
      skips the account while anyone else holds it.
 2. **`<store>/.config-share.lock` and `<store>/.codex-mcp-shared.lock`** — blocking `flock` with
-   cancellation, held only around `shareConfig` and `mcp share` mutations.
+   cancellation, held only around `shareConfig` and `mcp share` mutations (see the exception above).
 3. **`codatord` in-process single-flight** (Phase 2) per `(provider, account, token_fp)`.
 4. **Claude Code's own `proper-lockfile` directories** (Phase 2 refresh only, §6).
 
@@ -105,7 +116,7 @@ absent state with a 60-second fail-closed reservation, exactly like corruption.
   "schema_version": 2,
   "provider": "claude",
   "probe": {
-    "outcome": "usable | unknown | transient | rate_limit | malformed | auth | reserved",
+    "outcome": "usable | unknown | transport | rate_limit | malformed | auth | reserved",
     "attempted_at": "RFC 3339", "observed_at": "RFC 3339|null", "next_probe_at": "RFC 3339",
     "subscription": true, "subscription_until": "RFC 3339|null",
     "snapshot": { "…sanitized usage, the same projection as Go's v3 cache…" },
@@ -117,13 +128,33 @@ absent state with a 60-second fail-closed reservation, exactly like corruption.
     "status": "ok | auth_expired | auth_dead | fate_unknown",
     "credential_fp": "sha256 of the refresh token the decision applies to, or null",
     "struck_fp": "sha256 of the refresh token that got invalid_grant, or null",
+    "pending_refresh_fp": "Phase 2: sha256 of a refresh token possibly spent by a POST, or null",
     "since": "RFC 3339"
   }
 }
 ```
 
-`login PROVIDER NAME` deletes `state-v2.json` under the account `.lock` before exec, so the first
-post-login probe is immediate. Phase 2 adds `.unclaimed-<uuid>.json` beside it (§6).
+`Loaded::Valid` verifies only the envelope. A provider validates its `probe` section (dates, snapshot
+contents, allowance bits, deadlines) before using it and treats an invalid section like corruption
+(60-second fail-closed reservation, `claude_cache.go:430-476`).
+
+`login PROVIDER NAME` removes the `probe` section under the account `.lock` before exec, so the first
+post-login probe is immediate. It keeps the `auth` section: `auth_dead`, `fate_unknown` and
+`pending_refresh_fp` clear only when the on-disk refresh token's fingerprint changes (§5), so a
+cancelled login cannot erase a spent-generation guard. In Phase 1, where `auth` holds only `ok` or
+`auth_expired`, login also resets `auth_expired`. Phase 2 adds `.unclaimed-<uuid>.json` beside the
+state file (§6).
+
+**Durable probe transitions** (both providers, under the account `.lock`):
+1. Before starting a native probe, commit a reservation: `outcome: reserved` (an existing `auth` outcome
+   stays `auth`), `attempted_at = now`, `next_probe_at = now + 60 s`, allowance bits cleared, fresh
+   denials kept. If that write fails, do not probe (`claude_cache.go:87-108`).
+2. Expose a new allowance only after the completed result is written. If the result write fails, report
+   only the reservation's deadline (`claude_cache.go:160-164`).
+3. A prior auth denial survives cancellation, transport failure, malformed data and partial/unknown quota.
+   Only a completed usable result (Claude) or a validated known quota result (Codex) clears it.
+4. Codex writes state only for its auth marker: before retrying a stored denial (the 10-second fence)
+   and on the outcome (`codex_probe_state.go:32-60`).
 
 ## 5. Probing, freshness and failure policy
 
@@ -135,34 +166,44 @@ post-login probe is immediate. Phase 2 adds `.unclaimed-<uuid>.json` beside it (
   token refresh. Codator never reads tokens in Phase 1, except `refreshTokenExpiresAt` for
   `login_expires_at`, as Go does.
 - **Phase 2:** `codatord` adds a direct `GET https://api.anthropic.com/api/oauth/usage` with the stored
-  access token, plus identity from `/api/oauth/profile` and the native config's `oauthAccount`. It falls
-  back to the native probe when the access token is expired or a direct call fails before a response.
-  Parity with the native parser is shown with golden fixtures before the direct path can grant
-  eligibility.
+  access token. Subscription identity comes from `.credentials.json` (`subscriptionType`) confirmed by
+  `/api/oauth/profile` and the native config's `oauthAccount`; rate-limit availability comes from a
+  validated mapping of the usage response to Go's `rate_limits_available` / `rate_limits` decision
+  (`claude.go:342-366`). Incomplete evidence stays `unknown` and never grants eligibility. Parity with
+  the native parser is shown with golden fixtures first. The native probe can refresh tokens, so it is a
+  fallback only when refresh is enabled for that account and no spent-generation guard
+  (`pending_refresh_fp`, `fate_unknown`, `auth_dead`) applies; in the read-only daemon stage an expired
+  access token yields `unknown`.
 
 ### Retry and freshness
 
 | Observation | `outcome` | Next probe | Launch effect |
 | --- | --- | --- | --- |
 | Complete usable response (including a known exhausted window) | `usable` | 5 min | Fresh: eligible when headroom > 0 for the evaluated model |
-| Valid but partial response, quota unknown | `unknown` | 60 s | Verified identity may launch explicitly; never automatically |
-| Transport, DNS, timeout, process failure | `transient` | 60 s | Automatic skips; explicit may use a retained verified subscription |
-| Rate limit (429 or native equivalent) | `rate_limit` | see below | As transient; never automatic |
+| Valid but partial response (some model windows unusable) | `unknown` | 60 s | Per model: a model whose allowance bit was validated in this observation is treated as fresh usable for that model; other models: explicit only |
+| Transport, DNS, timeout, process failure | `transport` | 60 s | Automatic skips; explicit may use a retained verified subscription |
+| Rate limit (429 or native equivalent) | `rate_limit` | see below | As transport; never automatic |
 | Malformed or unrecognized native error | `malformed` | 60 s | Never launches |
 | Auth rejection on the **usage** call (401/403, native auth code, recognized login error) | `auth` | not retried until `status --refresh`, login or a fingerprint change | Both paths refuse; `auth.status = auth_expired` |
 | Interrupted probe | `reserved` | reservation expires 60 s after `attempted_at` | Fail closed |
 
 - **429 wait:** `Retry-After` present and > 0 → `Retry-After + 900 s`; `Retry-After: 0` → 300 s; absent,
-  invalid, beyond one year or a past HTTP date → 900 s. In Phase 2 polling, any `429` in the last hour also
-  sets a 360-second floor between later *successful* polls for that account. Negative jitter is applied
-  before the deadline is clamped, never after.
+  invalid, beyond one year or a past HTTP date → 900 s. `ProbeFailure.retry_at` carries this **final
+  absolute deadline**; the classifier computes it once and no later stage adds to it. In Phase 2 polling,
+  any `429` in the last hour also sets a 360-second floor between later *successful* polls for that
+  account. Jitter is applied before the final clamp, never after.
 - **Usage budget (Phase 2):** about 28–30 requests per hour per account across all machines. Exactly one
-  host polls a given account. Other hosts get its numbers only through `snapshot import` (Phase 3).
+  host polls a given account. Other hosts get its numbers only through `snapshot import` (Phase 3). In
+  Phase 2 the budget, the designated host and the provider 429 deadline bind **every** direct request,
+  including `status --refresh`.
 - `status --refresh` bypasses the success and failure deadlines and a stored `auth` outcome, but never the
-  `.lock`, and allows at most one attempt per account per 10 s measured from the last attempt.
-- **Freshness for launch:** only an `outcome: usable` snapshot younger than 5 minutes (from
-  `observed_at`) can make an account automatically eligible. Known exhausted windows and denials survive
-  later failures until their reset time.
+  `.lock`, and allows at most one attempt per account per 10 s measured from the last attempt. In Phase 1
+  this is Go's manual override for the native probe; Codex non-auth probes stay live.
+- **Freshness for launch:** usable evidence for the evaluated model — its validated allowance bit from an
+  observation younger than 5 minutes (`observed_at` in `[now − 5 min, now]`), a verified subscription, and
+  no applicable window exhaustion or denial — is required for automatic eligibility. A prior or
+  `last_good` snapshot never supplies an allowance after a failure. Known exhausted windows and denials
+  survive later failures until their reset time.
 
 ### Auth classes
 
@@ -170,8 +211,8 @@ post-login probe is immediate. Phase 2 adds `.unclaimed-<uuid>.json` beside it (
 | --- | --- | --- |
 | 401/403 or recognized login error from the **usage** call | `auth_expired` | Refused until a later usable probe, `status --refresh` success, login, or a change of credential fingerprint (Phase 2) |
 | Top-level `"error": "invalid_grant"` from **`/v1/oauth/token`** (Phase 2) | `auth_dead`, `struck_fp = sha256(posted refresh token)` | Refused until the on-disk refresh token's fingerprint differs from `struck_fp` (re-login), which clears it on the next read |
-| POST to `/v1/oauth/token` sent, response lost or process killed, disk unchanged on one re-read (Phase 2) | `fate_unknown` | No automatic refresh retry with that refresh token; refused until a successful usage call or re-login |
-| `invalid_client`, org-policy 403 on the token endpoint, 429, 5xx, timeouts before send | `transient` / `rate_limit` | Never a strike |
+| POST to `/v1/oauth/token` possibly sent and no successor persisted (lost response, cancel, process death found on restart via `pending_refresh_fp`) (Phase 2) | `fate_unknown` | Never refresh again with that refresh token; clears only when the on-disk refresh token's fingerprint changes. A successful usage GET proves access only: it allows explicit launch while the access token lasts but never clears the guard |
+| `invalid_client`, org-policy 403 on the token endpoint, 429, 5xx, timeouts before send | `transport` / `rate_limit` | Never a strike |
 
 Codex keeps today's semantics (`codex_probe_state.go`): an auth rejection persists as `auth_expired` and
 is retried only by `status --refresh` (10 s fence) or login; transport, malformed, empty or partial results
@@ -210,17 +251,24 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
 3. Re-read `.credentials.json`. Adopt a matching `.unclaimed-<uuid>.json` first (step 6). **Adopt the
    on-disk token and skip the POST only if** its access-token fingerprint ≠ `rejected_access_fp` **and** it
    expires more than 10 minutes from now.
-4. `POST https://platform.claude.com/v1/oauth/token`, 30-second timeout. If the response is lost, the
-   request is cancelled or the process dies after send: re-read the file once; if it still holds the posted
-   refresh token, set `fate_unknown` (§5).
+4. Before sending, durably write `auth.pending_refresh_fp = sha256(refresh token)` to `state-v2.json`;
+   if that write fails, do not send. Then `POST https://platform.claude.com/v1/oauth/token`, 30-second
+   timeout. If the response is lost or the request is cancelled after send: re-read the file once; if it
+   still holds the posted refresh token, set `fate_unknown` (§5). On start, a `pending_refresh_fp` whose
+   refresh token is still on disk with no complete matching stash becomes `fate_unknown`; one whose token
+   is gone is cleared.
 5. On 200, build the new record from the on-disk record, **preserving every unknown key**, and keep the
    posted refresh token if the response omits a new one. If the whole file (bytes hash) is unchanged since
-   step 3, write `.credentials.json.prev` (0600), then temp + `fsync` + `rename` (0600). If the file changed
-   meanwhile or the primary write fails, write `.unclaimed-<uuid>.json` (0600) holding
-   `{account, consumed_fp, record, observed_at}`. If both writes fail, set `fate_unknown`.
+   step 3, write `.credentials.json.prev` (0600), then temp + `fsync` + `rename` (0600), then clear
+   `pending_refresh_fp`. If the file changed meanwhile or the primary write fails, publish
+   `.unclaimed-<uuid>.json` atomically (temp + `fsync` + `rename`, 0600) holding only
+   `{account, consumed_fp, oauth_fields, observed_at}` — the token fields returned by the server, never a
+   whole derived record. If both writes fail, set `fate_unknown`.
 6. On start and before any POST, adopt an `.unclaimed-<uuid>.json` only while the file on disk still holds
-   the refresh token whose fingerprint is `consumed_fp`; otherwise retire it. `.prev` is never replayed
-   automatically.
+   the refresh token whose fingerprint is `consumed_fp`. Adoption takes the native locks of step 2,
+   re-reads `.credentials.json`, keeps its current sibling fields and replaces only the OAuth token fields
+   from the stash. A different refresh token on disk (another login) wins and the stash is retired.
+   `.prev` is never replayed automatically.
 7. Only a top-level `invalid_grant` sets `auth_dead` (§5).
 
 ## 7. Environment and sharing (always in the caller's process)
@@ -291,7 +339,21 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
 - The daemon returns launch metadata (account, native dir, quota summary) only. It never returns tokens.
   The CLI keeps the `.lock`, environment, sharing and exec.
 
-## 10. Validation boundary
+## 10. Snapshot exchange and Kumo preflight (Phase 3)
+
+- `snapshot export` writes one row per account keyed by `(email, org_uuid)`: provider, identity, the
+  usable window metrics, `observed_at` and `resets_at`. Never tokens, auth state, reservations or labels.
+- `snapshot import FILE [--hold SECONDS]` validates the whole payload before writing anything. It matches
+  only locally enrolled accounts by `(email, org_uuid)` (a duplicate match rejects the row; unknown
+  identities are skipped, never created). It imports only usable metrics with their original
+  `observed_at` and `resets_at`, and only when newer than the local observation (monotonic). It never
+  changes local `auth`, reservations, denials or `.lock` state, and skips busy accounts. Imported data is
+  fresh until `min(observed_at + 5 min, observed_at + hold, earliest reset)`; import time never extends it.
+- Kumo's preflight uses `codator status --json --model <lane model>` as advisory only, across the herdr,
+  headless and tmux drivers; it treats `available_at: null` as "no known time" and keeps the post-claim
+  failure path.
+
+## 11. Validation boundary
 
 Phase gates run against disposable stores (`XDG_DATA_HOME` in a temp directory) with fake native binaries
 and fake HTTP servers. They prove process, argv, lock, exit-code, state and protocol behavior. They do not
