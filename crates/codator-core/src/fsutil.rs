@@ -114,7 +114,7 @@ impl Dir {
         check_component(name)?;
         let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         if flags.contains(OFlags::CREATE) {
-            let permissions = Mode::from_raw_mode(mode);
+            let permissions = raw_mode(mode);
             match fs::openat(&self.fd, name, flags | OFlags::EXCL, permissions) {
                 Ok(fd) => {
                     fs::fchmod(&fd, permissions)?;
@@ -307,10 +307,21 @@ fn check_ancestor(stat: &Stat) -> io::Result<()> {
     Ok(())
 }
 
+/// `mode_t` is 32-bit on Linux and 16-bit on macOS; permission bits always fit in 16.
+#[allow(clippy::useless_conversion)]
+fn mode_bits(stat: &Stat) -> u32 {
+    u32::from(stat.st_mode) & 0o7777
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn raw_mode(mode: u32) -> Mode {
+    Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode)
+}
+
 fn check_private_file(stat: &Stat, mode: u32) -> io::Result<()> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
         || stat.st_uid != getuid().as_raw()
-        || stat.st_mode & 0o7777 != mode
+        || mode_bits(stat) != mode
     {
         return Err(unsafe_entry(
             "must be a regular file owned by this user with private permissions",

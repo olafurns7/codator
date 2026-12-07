@@ -70,6 +70,21 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+  rust-macos:
+    # Compile-only until macOS is a tested v2 target (keeps the 16-bit mode_t paths building).
+    name: Rust v2 (macOS Apple Silicon, check)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.99.0
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup default 1.99.0
+      - name: Check
+        run: cargo check --locked --workspace --all-targets
+
   govulncheck:
     name: govulncheck (${{ matrix.name }})
     runs-on: ubuntu-latest
