@@ -29,6 +29,10 @@ const CONFIRMATION_TTL: Duration = Duration::from_secs(24 * 3600);
 struct ConfirmedIdentity {
     refresh_fp: String,
     plan: String,
+    /// The credentials' `subscriptionType` when the profile was read. It can lag the
+    /// profile (native rewrites it later), so the cache is keyed on it as well as `plan`.
+    #[serde(default)]
+    credential_plan: Option<String>,
     email: String,
     org: String,
     at: Stamp,
@@ -46,12 +50,15 @@ impl ConfirmedIdentity {
             && (crate::usage::known_subscription(&self.plan)
                 || self.plan.eq_ignore_ascii_case("free"))
             && self.plan.len() <= 32
+            && self.credential_plan.as_ref().is_none_or(|plan| {
+                plan.len() <= 32
+                    && (crate::usage::known_subscription(plan) || plan.eq_ignore_ascii_case("free"))
+            })
     }
 }
 
 enum Profile {
     Verified(String),
-    Contradicted,
     Unconfirmed,
 }
 
@@ -265,12 +272,6 @@ impl Observation<'_> {
                 probe.direct.native_snapshot = false;
                 Ok(Reading::Snapshot(to_native_usage(&raw, Some(&plan))))
             }
-            Profile::Contradicted => {
-                probe.direct.access_until = disk.expires().map(Stamp);
-                probe.direct.identity_unconfirmed = false;
-                probe.direct.native_snapshot = false;
-                Ok(Reading::Snapshot(to_native_usage(&raw, None)))
-            }
             Profile::Unconfirmed => Ok(Reading::Unconfirmed),
         }
     }
@@ -417,7 +418,7 @@ impl Observation<'_> {
         let now = self.now();
         if let Some(cached) = &probe.direct.confirmation
             && fingerprint.as_ref() == Some(&cached.refresh_fp)
-            && cached.plan == plan
+            && (cached.plan == plan || cached.credential_plan.as_deref() == Some(plan))
             && now
                 .duration_since(cached.at.0)
                 .is_ok_and(|age| age < CONFIRMATION_TTL)
@@ -443,13 +444,16 @@ impl Observation<'_> {
         let Ok(profile) = serde_json::from_slice::<Value>(&response.body) else {
             return Ok(Profile::Unconfirmed);
         };
-        if !profile_matches(&profile, plan, &email, &org) {
-            return Ok(Profile::Contradicted);
-        }
+        // An identity mismatch or an unrecognised plan is not evidence of "no
+        // subscription": stay unconfirmed (hidden, never ineligible).
+        let Some(verified) = profile_plan(&profile, &email, &org) else {
+            return Ok(Profile::Unconfirmed);
+        };
         if let Some(refresh_fp) = fingerprint {
             let confirmed = ConfirmedIdentity {
                 refresh_fp,
-                plan: plan.to_owned(),
+                plan: verified.to_owned(),
+                credential_plan: (!verified.eq_ignore_ascii_case(plan)).then(|| plan.to_owned()),
                 email,
                 org,
                 at: Stamp(now),
@@ -458,7 +462,9 @@ impl Observation<'_> {
                 probe.direct.confirmation = Some(confirmed);
             }
         }
-        Ok(Profile::Verified(plan.to_owned()))
+        // The profile is the server's view; native claude adopts it over a stale
+        // credentials `subscriptionType` the same way.
+        Ok(Profile::Verified(verified.to_owned()))
     }
 
     fn local_identity(&self) -> crate::Identity {
@@ -482,27 +488,49 @@ impl Observation<'_> {
     }
 }
 
-pub(super) fn profile_matches(profile: &Value, plan: &str, email: &str, org: &str) -> bool {
+/// The plan a `/api/oauth/profile` body names for this local identity, or `None` when
+/// the identity differs or no plan is recognised.
+///
+/// Native claude (2.1.337) derives `subscriptionType` from
+/// `organization.organization_type` through a fixed table (`claude_max`, `claude_pro`,
+/// `claude_team`, `claude_enterprise`); `account.has_claude_max`/`has_claude_pro` only
+/// drive an upsell notice there and are used here as a last resort.
+pub(super) fn profile_plan(profile: &Value, email: &str, org: &str) -> Option<&'static str> {
     let account = &profile["account"];
     let organization = &profile["organization"];
-    account["email"]
+    let same = account["email"]
         .as_str()
         .is_some_and(|value| value.eq_ignore_ascii_case(email))
-        && organization["uuid"].as_str() == Some(org)
-        && if let Some(value) = organization["subscription_type"].as_str() {
-            value.eq_ignore_ascii_case(plan)
-        } else {
-            match plan.to_ascii_lowercase().as_str() {
-                "max" => organization["has_claude_max"] == true,
-                "pro" => {
-                    organization["has_claude_pro"] == true && organization["has_claude_max"] != true
-                }
-                "team" | "enterprise" | "free" => organization["organization_type"]
-                    .as_str()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(plan)),
-                _ => false,
-            }
+        && organization["uuid"].as_str() == Some(org);
+    if !same {
+        return None;
+    }
+    let named = |field: &Value| {
+        let value = field.as_str()?.trim().to_ascii_lowercase();
+        match value.strip_prefix("claude_").unwrap_or(&value) {
+            "max" => Some("max"),
+            "pro" => Some("pro"),
+            "team" => Some("team"),
+            "enterprise" => Some("enterprise"),
+            "free" => Some("free"),
+            _ => None,
         }
+    };
+    named(&organization["organization_type"])
+        .or_else(|| named(&organization["subscription_type"]))
+        .or_else(|| {
+            if organization["organization_type"].is_string() {
+                // A type native does not map is a non-subscription organisation there;
+                // do not let account flags override it.
+                None
+            } else if account["has_claude_max"] == true {
+                Some("max")
+            } else if account["has_claude_pro"] == true {
+                Some("pro")
+            } else {
+                None
+            }
+        })
 }
 
 pub(super) fn to_native_usage(raw: &Value, plan: Option<&str>) -> Value {
