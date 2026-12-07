@@ -265,6 +265,7 @@ fn direct_and_native_share_quota_decisions_and_snapshots() {
         let direct = fixture.observe(&direct_state, &http, READ_ONLY, 0, false);
         let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
         let native = crate::probe_state::run(
+            None,
             &native_state,
             &fixture.account,
             Some(ModelFamily::Opus),
@@ -410,6 +411,7 @@ fn lost_post_stops_refresh_and_later_usage_allows_explicit_only() {
     assert_eq!(http.posts(), 1);
 
     let phase1 = crate::probe_state::run(
+        Some(&fixture.store),
         &state,
         &fixture.account,
         Some(ModelFamily::Opus),
@@ -1049,6 +1051,7 @@ fn warm_launch_uses_live_expiry_after_coordinator_or_native_rotation() {
             assert!(timestamp::parse(&expiry).unwrap() > fixture.now + Duration::from_secs(120));
         }
         let phase1 = crate::probe_state::run(
+            Some(&fixture.store),
             &state,
             &fixture.account,
             Some(ModelFamily::Opus),
@@ -1449,5 +1452,343 @@ fn expired_access_does_not_retry_a_stored_auth_denial() {
             assert_eq!(cached.details.auth_status, Some(AuthStatus::AuthExpired));
             assert!(!can_launch_explicit(&cached.quota));
         }
+    }
+}
+
+fn with_imported_claude(
+    fixture: &Fixture,
+    io: &dyn StateIo,
+    observed: SystemTime,
+    until: SystemTime,
+    session_used: f64,
+) {
+    let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
+    let mut state = match io.load(&fixture.account).unwrap() {
+        Loaded::Valid(state) => state,
+        Loaded::Missing => StateV2::new(Provider::Claude),
+        Loaded::Invalid => panic!("invalid test state"),
+    };
+    state.extra.insert(
+        "imported_snapshot".into(),
+        json!({
+            "row": {
+                "provider": "claude",
+                "identity": {"email": "work@example.test", "org_uuid": "org-1"},
+                "observed_at": timestamp::format(observed),
+                "resets_at": fixtures::RESET,
+                "windows": [
+                    {"kind": "session", "used_percent": session_used, "resets_at": fixtures::RESET},
+                    {"kind": "weekly", "used_percent": 25.0, "resets_at": fixtures::RESET},
+                    {"kind": "fable", "used_percent": 40.0, "resets_at": fixtures::RESET}
+                ]
+            },
+            "fresh_until": timestamp::format(until)
+        }),
+    );
+    io.store(&fixture.account, &state).unwrap();
+}
+
+#[test]
+fn fresh_import_supplies_selectable_claude_quota_without_http_or_native() {
+    let fixture = Fixture::new();
+    let io = fixture.store.state_io();
+    let mock = Mock::default();
+    let observed = fixture.now - Duration::from_secs(1);
+    let deadline = observed + Duration::from_secs(120);
+    with_imported_claude(&fixture, &io, observed, deadline, 10.0);
+
+    let marker = fixture.account.native_dir.join("native-invoked");
+    let native = fixture.account.account_dir.join("claude-fixture");
+    executable(
+        &native,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    );
+    let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
+    for model in [ModelFamily::Opus, ModelFamily::Fable] {
+        let outcome = observe_with_native(
+            &fixture.store,
+            &io,
+            &fixture.account,
+            Some(model),
+            false,
+            &READ_ONLY,
+            &mock,
+            &fixture.endpoints,
+            fixture.now,
+            &Cancel::new(),
+            Some(&native),
+            &[],
+        );
+        assert!(outcome.quota.subscription && outcome.quota.known && outcome.quota.eligible);
+        assert!(can_launch_explicit(&outcome.quota));
+        assert_eq!(outcome.details.observed_at, Some(observed));
+        assert_eq!(outcome.details.next_probe_at, Some(deadline));
+        let headroom = if model == ModelFamily::Fable {
+            60.0
+        } else {
+            75.0
+        };
+        assert_eq!(outcome.quota.headroom, headroom);
+    }
+    assert!(mock.getters.lock().unwrap().is_empty());
+    assert_eq!(mock.posts(), 0);
+    assert!(!marker.exists());
+    assert!(fixture.saved(&io).probe.is_none());
+}
+
+#[test]
+fn expired_or_forced_claude_import_observes_directly() {
+    for force in [false, true] {
+        let fixture = Fixture::new();
+        let io = fixture.store.state_io();
+        let payload = fixtures::complete(55.0, 20.0);
+        let mock = Mock::new([reply(200, payload["rate_limits"].clone())], []);
+        let observed = fixture.now - Duration::from_secs(1);
+        let until = if force {
+            fixture.now + Duration::from_secs(90)
+        } else {
+            fixture.now
+        };
+        with_imported_claude(&fixture, &io, observed, until, 10.0);
+        let outcome = fixture.observe(&io, &mock, READ_ONLY, 0, force);
+        assert!(outcome.quota.eligible);
+        assert_ne!(outcome.details.observed_at, Some(observed));
+        assert_eq!(outcome.details.windows[1].used_percent, Some(55.0));
+        assert_eq!(mock.gets("/usage"), 1);
+    }
+}
+
+#[test]
+fn claude_auth_denial_and_spent_guard_take_precedence_over_fresh_import() {
+    for status in [AuthStatus::AuthExpired, AuthStatus::FateUnknown] {
+        let fixture = Fixture::new();
+        fixture.credentials(ACCESS, REFRESH, 0);
+        let io = fixture.store.state_io();
+        let mut state = StateV2::new(Provider::Claude);
+        state.auth = Some(codator_core::state::AuthState {
+            status,
+            since: timestamp::format(fixture.now - Duration::from_secs(5)),
+            credential_fp: None,
+            struck_fp: None,
+            pending_refresh_fp: None,
+            extra: Default::default(),
+        });
+        {
+            let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
+            io.store(&fixture.account, &state).unwrap();
+        }
+        let observed = fixture.now - Duration::from_secs(1);
+        with_imported_claude(
+            &fixture,
+            &io,
+            observed,
+            fixture.now + Duration::from_secs(60),
+            10.0,
+        );
+        let mock = Mock::default();
+        let outcome = fixture.observe(&io, &mock, READ_ONLY, 0, false);
+        assert_eq!(outcome.details.auth_status, Some(status));
+        assert!(!outcome.quota.eligible && !can_launch_explicit(&outcome.quota));
+        assert_ne!(outcome.details.observed_at, Some(observed));
+        assert_eq!(mock.gets("/usage"), 0);
+    }
+}
+
+#[test]
+fn newer_local_claude_observation_wins_over_fresh_import() {
+    let fixture = Fixture::new();
+    let io = fixture.store.state_io();
+    let payload = fixtures::complete(65.0, 20.0);
+    let mock = Mock::new([reply(200, payload["rate_limits"].clone())], []);
+    let local = fixture.observe(&io, &mock, READ_ONLY, 0, false);
+    let observed = fixture.now - Duration::from_secs(10);
+    with_imported_claude(
+        &fixture,
+        &io,
+        observed,
+        fixture.now + Duration::from_secs(60),
+        10.0,
+    );
+    let outcome = fixture.observe(&io, &mock, READ_ONLY, 1, false);
+    assert_eq!(outcome.details.observed_at, local.details.observed_at);
+    assert_eq!(outcome.details.windows, local.details.windows);
+    assert_eq!(mock.gets("/usage"), 1);
+}
+
+#[test]
+fn fresh_import_cannot_clear_claude_local_exhaustion_or_reservation() {
+    let fixture = Fixture::new();
+    let io = fixture.store.state_io();
+    let payload = fixtures::complete(100.0, 20.0);
+    let mock = Mock::new([reply(200, payload["rate_limits"].clone())], []);
+    let local = fixture.observe(&io, &mock, READ_ONLY, 0, false);
+    assert!(!local.quota.eligible && local.quota.known);
+    let observed = fixture.now + Duration::from_secs(1);
+    with_imported_claude(
+        &fixture,
+        &io,
+        observed,
+        observed + Duration::from_secs(120),
+        10.0,
+    );
+    let outcome = fixture.observe(&io, &mock, READ_ONLY, 2, false);
+    assert_eq!(outcome.details.observed_at, Some(observed));
+    assert!(!outcome.quota.eligible && outcome.quota.known);
+    assert!(!outcome.details.known_exhausted.is_empty());
+
+    {
+        let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
+        let mut file = fixture.saved(&io);
+        let reserved = ProbeState::reserved(fixture.now + Duration::from_secs(3));
+        persist(&io, &fixture.account, &mut file, &reserved).unwrap();
+    }
+    let outcome = fixture.observe(&io, &mock, READ_ONLY, 4, false);
+    assert!(!outcome.quota.eligible && !can_launch_explicit(&outcome.quota));
+    assert_ne!(outcome.details.observed_at, Some(observed));
+    assert_eq!(mock.gets("/usage"), 1);
+}
+
+fn daemonless_import_probe(
+    fixture: &Fixture,
+    io: &dyn StateIo,
+    force: bool,
+    native: impl FnOnce() -> Result<Value, NativeProbeError>,
+) -> ProbeOutcome {
+    let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
+    crate::probe_state::run(
+        Some(&fixture.store),
+        io,
+        &fixture.account,
+        Some(ModelFamily::Opus),
+        force,
+        &Cancel::new(),
+        || fixture.now,
+        native,
+    )
+}
+
+fn fresh_daemonless_import(fixture: &Fixture, io: &dyn StateIo) -> SystemTime {
+    let observed = fixture.now - Duration::from_secs(1);
+    with_imported_claude(
+        fixture,
+        io,
+        observed,
+        fixture.now + Duration::from_secs(60),
+        10.0,
+    );
+    observed
+}
+
+#[test]
+fn daemonless_import_cannot_bypass_auth_and_spent_guards() {
+    for (status, pending, probe_auth) in [
+        (Some(AuthStatus::AuthExpired), false, false),
+        (Some(AuthStatus::AuthDead), false, false),
+        (Some(AuthStatus::FateUnknown), false, false),
+        (Some(AuthStatus::Ok), true, false),
+        (None, false, true),
+    ] {
+        let fixture = Fixture::new();
+        let io = fixture.store.state_io();
+        let observed = fresh_daemonless_import(&fixture, &io);
+        {
+            let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
+            let mut file = fixture.saved(&io);
+            file.auth = status.map(|status| codator_core::state::AuthState {
+                status,
+                since: timestamp::format(fixture.now - Duration::from_secs(10)),
+                credential_fp: None,
+                struck_fp: None,
+                pending_refresh_fp: pending.then(|| "local-pending-fingerprint".into()),
+                extra: Default::default(),
+            });
+            if probe_auth {
+                let mut probe = ProbeState::reserved(fixture.now - Duration::from_secs(10));
+                probe.outcome = Outcome::Auth;
+                persist(&io, &fixture.account, &mut file, &probe).unwrap();
+            } else {
+                io.store(&fixture.account, &file).unwrap();
+            }
+        }
+
+        let outcome = daemonless_import_probe(&fixture, &io, false, || {
+            panic!("local auth guard started a native probe");
+        });
+        assert!(
+            !outcome.quota.eligible && !can_launch_explicit(&outcome.quota),
+            "status={status:?}, pending={pending}, probe_auth={probe_auth}"
+        );
+        assert_ne!(outcome.details.observed_at, Some(observed));
+        assert_eq!(outcome.quota.probe_failure, Some(ProbeFailureKind::Auth));
+    }
+}
+
+#[test]
+fn daemonless_import_rechecks_email_and_org_at_cache_read() {
+    for (email, org) in [
+        ("other@example.test", "org-1"),
+        ("work@example.test", "org-2"),
+    ] {
+        let fixture = Fixture::new();
+        let io = fixture.store.state_io();
+        let observed = fresh_daemonless_import(&fixture, &io);
+        write(
+            &fixture.account.native_dir.join(".config.json"),
+            json!({"oauthAccount":{"emailAddress":email,"organizationUuid":org}}).to_string(),
+            0o600,
+        );
+        let outcome =
+            daemonless_import_probe(&fixture, &io, false, || Ok(fixtures::complete(55.0, 20.0)));
+        assert_eq!(outcome.details.observed_at, Some(fixture.now));
+        assert_ne!(outcome.details.observed_at, Some(observed));
+        assert_eq!(outcome.details.windows[1].used_percent, Some(55.0));
+    }
+}
+
+#[test]
+fn forced_daemonless_probe_bypasses_a_fresh_import() {
+    let fixture = Fixture::new();
+    let io = fixture.store.state_io();
+    let observed = fresh_daemonless_import(&fixture, &io);
+    let outcome =
+        daemonless_import_probe(&fixture, &io, true, || Ok(fixtures::complete(55.0, 20.0)));
+    assert_eq!(outcome.details.observed_at, Some(fixture.now));
+    assert_ne!(outcome.details.observed_at, Some(observed));
+    assert_eq!(outcome.details.windows[1].used_percent, Some(55.0));
+}
+
+#[test]
+fn daemonless_import_requires_local_credentials_and_verified_identity() {
+    for (rotation, unconfirmed, logged_out) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let fixture = Fixture::new();
+        let io = fixture.store.state_io();
+        let observed = fresh_daemonless_import(&fixture, &io);
+        {
+            let _lock = wait_for_account_lock(&fixture.store, &fixture.account);
+            let mut file = fixture.saved(&io);
+            file.extra.insert(
+                "claude_direct".into(),
+                json!({
+                    "verify_after_rotation": rotation, "identity_unconfirmed": unconfirmed
+                }),
+            );
+            io.store(&fixture.account, &file).unwrap();
+            if logged_out {
+                fs::remove_file(fixture.path()).unwrap();
+            }
+        }
+        let outcome = daemonless_import_probe(&fixture, &io, false, || {
+            Err(ProbeFailure::new(ProbeFailureKind::Auth).into())
+        });
+        assert!(
+            !outcome.quota.eligible && !can_launch_explicit(&outcome.quota),
+            "rotation={rotation}, unconfirmed={unconfirmed}, logged_out={logged_out}"
+        );
+        assert_eq!(outcome.quota.probe_failure, Some(ProbeFailureKind::Auth));
+        assert_ne!(outcome.details.observed_at, Some(observed));
     }
 }

@@ -377,6 +377,10 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
   `observed_at` and `resets_at`, and only when newer than the local observation (monotonic). It never
   changes local `auth`, reservations, denials or `.lock` state, and skips busy accounts. Imported data is
   fresh until `min(observed_at + 5 min, observed_at + hold, earliest reset)`; import time never extends it.
+  A fresh Claude import with typed windows supplies status and launch eligibility and suppresses
+  ordinary usage probes subject to local auth guards, reservations, locks, newer observations and
+  known exhaustion, while `status --refresh` follows the normal probe budget and Codex imports
+  supply display data only.
 - Kumo's preflight uses `codator status --json [--model <lane model>] <provider>` as advisory only (it
   passes `--model` for Claude lanes only, since Codex model ids are a usage error), across the herdr,
   headless and tmux drivers; it treats `available_at: null` as "no known time" and keeps the post-claim

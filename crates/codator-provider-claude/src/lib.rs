@@ -5,6 +5,7 @@ mod model;
 mod native;
 mod probe_state;
 mod setup;
+mod snapshot;
 mod status;
 mod timestamp;
 mod usage;
@@ -13,6 +14,8 @@ pub mod v2;
 pub use environment::env;
 pub use model::{launch_model, runtime_default};
 pub use setup::{Identity, identity, login_expiry, login_expiry_text, recover_setup};
+pub use snapshot::{snapshot_windows, snapshot_windows_usable};
+pub use usage::{SnapshotWindow, SnapshotWindowKind};
 
 use std::time::SystemTime;
 
@@ -42,6 +45,7 @@ pub fn probe(
         );
     }
     probe_state::run(
+        Some(store),
         state,
         account,
         model,
