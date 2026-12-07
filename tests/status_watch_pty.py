@@ -36,6 +36,19 @@ def drain(master, seconds):
     return bytes(data)
 
 
+def settle(master, quiet=0.35, cap=5.0):
+    # Read until a frame finishes: output, then `quiet` seconds of silence (or `cap`).
+    # A fixed window can end mid-redraw on slow runners and mix two frames.
+    data = bytearray()
+    deadline = time.monotonic() + cap
+    while time.monotonic() < deadline:
+        chunk = drain(master, min(quiet, max(0, deadline-time.monotonic())))
+        if not chunk and data:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
 def screen(data, cols, rows):
     grid = [[" "] * cols for _ in range(rows)]
     x = y = 0
@@ -232,7 +245,7 @@ def view_case(no_color=False):
         proc=subprocess.Popen([BINARY,"status","--watch","codex"],stdin=slave,stdout=slave,stderr=slave,env=env,close_fds=True)
         all_data=bytearray()
         def read(cols=180,rows=40):
-            data=drain(master,0.35);all_data.extend(data);return screen(data,cols,rows)
+            data=settle(master);all_data.extend(data);return screen(data,cols,rows)
         try:
             view=read()
             assert log.read_text().splitlines()==["probe","probe"],"initial collection"
