@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+codator-core = { path = "crates/codator-core" }
+codator-ipc = { path = "crates/codator-ipc" }
+codator-provider-claude = { path = "crates/codator-provider-claude" }
+codator-provider-codex = { path = "crates/codator-provider-codex" }
+serde = { version = "1.0.229", features = ["derive"] }
+# One serde_json is linked into every crate, so these features apply workspace-wide:
+# arbitrary_precision (Codex RPC numbers) and raw_value (Claude config preservation).
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "raw_value"] }
+rustix = { version = "1.1.6", features = ["fs", "process", "thread", "net", "event", "pipe"] }
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+signal-hook = "0.3.18"
+httpdate = "1.0.3"
+regex = "1.13.1"
+http = "1.5.0"
+httparse = "1.10.1"
+percent-encoding = "2.3.2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
