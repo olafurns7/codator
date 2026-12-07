@@ -1889,6 +1889,8 @@ fn snapshot_import_bounds_input_at_one_mibibyte() {
     assert!(account.account_dir.join("state-v2.json").exists());
 }
 
+// rustix exposes mkfifoat on Linux only; the rejection itself is platform-neutral.
+#[cfg(target_os = "linux")]
 #[test]
 fn snapshot_import_rejects_fifo_without_waiting_for_a_writer() {
     use rustix::fs::{CWD, Mode, mkfifoat};
