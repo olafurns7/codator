@@ -11,9 +11,12 @@ serde.workspace = true
 serde_json.workspace = true
 codator-core.workspace = true
 rustix.workspace = true
-
-[dev-dependencies]
+sha2.workspace = true
 tempfile.workspace = true
+time.workspace = true
+http.workspace = true
+httparse.workspace = true
+percent-encoding.workspace = true
 
 [lints]
 workspace = true
