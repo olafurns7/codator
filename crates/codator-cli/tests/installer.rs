@@ -118,7 +118,8 @@ esac
 "#;
 
 const FLOCK: &str = r#"#!/bin/sh
-read -r held < "$FAKE_LOCK_HELD" || held=0
+held=0
+read -r held < "$FAKE_LOCK_HELD" || :
 if [ "$held" -gt 0 ]; then
   echo $((held - 1)) > "$FAKE_LOCK_HELD"
   echo 'flock busy' >> "$FAKE_SYSTEMCTL_LOG"
