@@ -51,7 +51,12 @@ git push origin "refs/tags/$tag"
 gh workflow run release.yml --repo olafurns7/codator --ref "$tag" -f checksums_sha256=
 ~~~
 
-The workflow runs `scripts/release.sh TARGET` on each runner using Rust 1.99.0.
+The workflow refuses to build unless it runs from a `vMAJOR.MINOR.PATCH` tag
+that still names the commit it checked out. It then runs
+`RELEASE_TAG="$tag" scripts/release.sh TARGET` on each runner using Rust 1.99.0.
+The script refuses to build when `HEAD` is not the commit the tag names or a
+tracked file differs from it. Test builds that are never released, such as the
+pull request packaging check, set `CODATOR_UNTAGGED_BUILD=1` in place of a tag.
 On Linux it builds both packages with
 `cargo build --release --locked -p codator-cli -p codatord --target TARGET`.
 On macOS it builds `codator-cli`. It smoke-tests the binaries on their native
@@ -59,15 +64,21 @@ runners, then runs `scripts/release.sh --manifest` to assemble and verify the
 package. The build jobs upload Actions artifacts and have read-only repository
 access.
 
-For a local build, run `scripts/release.sh TARGET` with that Rust target and
+For a local build, check out the tag and run
+`RELEASE_TAG="$tag" scripts/release.sh TARGET` with that Rust target and
 linker installed. To assemble the full package locally, place the six binaries
 in one fresh `DIST_DIR` (defaults to `dist/`) and run
 `DIST_DIR="$dist" scripts/release.sh --manifest`.
 
 Once the tagged workflow succeeds, set `build_run` to its Actions run ID.
-Download and check the package, then upload the eleven files to a draft:
+Check that the run built the tag's commit, download and check the package,
+then upload the eleven files to a draft:
 
 ~~~sh
+test "$(gh run view "$build_run" --repo olafurns7/codator \
+  --json workflowName,event,headBranch,headSha,conclusion \
+  --jq '[.workflowName, .event, .headBranch, .headSha, .conclusion] | join(" ")')" = \
+  "Release workflow_dispatch $tag $(git rev-list -n1 "$tag") success"
 dist=$(mktemp -d)
 gh run download "$build_run" --repo olafurns7/codator --name codator-release --dir "$dist"
 (cd "$dist" && shasum -a 256 -c SHA256SUMS)

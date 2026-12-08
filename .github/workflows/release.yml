@@ -15,11 +15,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tag:
+    if: inputs.checksums_sha256 == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GH_REPO: "olafurns7/codator"
+      GH_TOKEN: "${{ github.token }}"
+      RELEASE_REF: "${{ github.ref }}"
+      RELEASE_REF_TYPE: "${{ github.ref_type }}"
+      RELEASE_TAG: "${{ github.ref_name }}"
+      RELEASE_SHA: "${{ github.sha }}"
+    steps:
+      - name: Require a release tag that still names this commit
+        shell: sh
+        run: |
+          set -eu
+          fail() {
+            printf '%s\n' "release build: $*" >&2
+            exit 1
+          }
+          [ "$RELEASE_REF_TYPE" = tag ] || fail "workflow must run from a tag"
+          [ "$RELEASE_REF" = "refs/tags/$RELEASE_TAG" ] || fail "workflow ref is not the matching tag ref"
+          if ! printf '%s\n' "$RELEASE_TAG" | awk -F. '
+            NF != 3 ||
+            $1 !~ /^v[0-9][0-9]*$/ ||
+            $2 !~ /^[0-9][0-9]*$/ ||
+            $3 !~ /^[0-9][0-9]*$/ { exit 1 }
+          '; then
+            fail "release tag must be a conservative vMAJOR.MINOR.PATCH tag"
+          fi
+          tagged=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          [ "$tagged" = "$RELEASE_SHA" ] || fail "tag $RELEASE_TAG no longer names $RELEASE_SHA"
+
   build:
+    needs: tag
     if: inputs.checksums_sha256 == ''
     permissions:
       contents: read
     uses: ./.github/workflows/package.yml
+    with:
+      release_tag: ${{ github.ref_name }}
 
   sign:
     if: inputs.checksums_sha256 != ''

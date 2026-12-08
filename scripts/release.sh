@@ -32,6 +32,21 @@ case "${1:-}" in
 	*) printf 'Usage: %s <Rust release target | --manifest>\n' "$0" >&2; exit 2 ;;
 esac
 
+fail() {
+	printf 'release.sh: %s\n' "$*" >&2
+	exit 1
+}
+
+# A release build must come from exactly the commit its tag names.
+tag=${RELEASE_TAG-}
+if [ -n "$tag" ]; then
+	tagged=$(git rev-parse -q --verify "refs/tags/$tag^{commit}") || fail "no tag named $tag"
+	[ "$(git rev-parse HEAD)" = "$tagged" ] || fail "HEAD is not the commit tagged $tag"
+	git diff --quiet HEAD -- || fail "tracked files differ from $tag"
+elif [ "${CODATOR_UNTAGGED_BUILD-}" != 1 ]; then
+	fail "set RELEASE_TAG to the release tag, or CODATOR_UNTAGGED_BUILD=1 for a build that is never released"
+fi
+
 target=$1
 build_dir=${CARGO_TARGET_DIR:-target}
 case "$platform" in
