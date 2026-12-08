@@ -565,6 +565,36 @@ fn shims_are_opt_in_symlinks_that_preserve_unrelated_files() {
     );
     assert_file(&other.join("codator"), b"keep this file");
 
+    let (symlinked, outside) = (h.dir("symlinked shim dir"), h.dir("outside shim dir"));
+    let (dangling, missing) = (h.dir("dangling shim dir"), h.dir("missing shim target"));
+    for dir in [&symlinked, &outside, &dangling] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(outside.join("codator"), "keep other codator").unwrap();
+    fs::write(outside.join("claude"), "keep other claude").unwrap();
+    for (install_dir, target) in [(&symlinked, &outside), (&dangling, &missing)] {
+        let shims = install_dir.join("codator-shims");
+        symlink(target, &shims).unwrap();
+        let run = h.install(install_dir, &[("CODATOR_SHIMS", "1")], PathMode::Isolated);
+        run.assert_ok();
+        let notice = format!(
+            "Skipped shims: {} is a symlink, not a directory.\n",
+            shims.display()
+        );
+        assert!(run.output.ends_with(&notice), "{}", run.output);
+        for s in ["shim directory first on PATH", "codex shim", "claude shim"] {
+            assert!(!run.output.contains(s), "{}", run.output);
+        }
+        assert_eq!(fs::read_link(&shims).unwrap(), *target);
+        assert_installed(install_dir, "codator", &cli_asset("codator-v2-linux-amd64"));
+    }
+    assert_file(&outside.join("codator"), b"keep other codator");
+    assert_file(&outside.join("claude"), b"keep other claude");
+    let claude_meta = fs::symlink_metadata(outside.join("claude")).unwrap();
+    assert!(claude_meta.is_file());
+    assert_absent(&outside.join("codex"));
+    assert_absent(&missing);
+
     h.install(
         &h.dir("invalid shims"),
         &[("CODATOR_SHIMS", "2")],

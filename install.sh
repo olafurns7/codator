@@ -220,6 +220,12 @@ if [ -n "$shortcuts" ]; then
 fi
 if [ "$install_shims" = 1 ]; then
 	shim_dir=$install_dir/codator-shims
+	if [ -L "$shim_dir" ]; then
+		printf 'Skipped shims: %s is a symlink, not a directory.\n' "$shim_dir" >&2
+		install_shims=0
+	fi
+fi
+if [ "$install_shims" = 1 ]; then
 	mkdir -p "$shim_dir" || fail "cannot create $shim_dir"
 	for shim in codex claude; do
 		target=$shim_dir/$shim
