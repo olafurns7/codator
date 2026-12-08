@@ -1,5 +1,5 @@
 //! install.sh and the README and SECURITY install recipes, run with /bin/sh against a fake
-//! release, fake curl, gh, uname and systemctl, and a logging mv. Nothing leaves the temp dir.
+//! release, fake curl, gh, uname, systemctl and flock, and a logging mv. Nothing leaves the temp dir.
 
 use std::cell::Cell;
 use std::fs;
@@ -37,7 +37,11 @@ doctor)
   [ "${FAKE_DOCTOR_RESULT:-ok}" = fail ] && exit 1
   exit 0
   ;;
-daemon) [ "${2:-}" = status ] && [ "${FAKE_DAEMON:-running}" = none ] && exit 1; exit 0 ;;
+daemon)
+  [ "${CODATOR_NO_DAEMON:-}" = 1 ] && exit 1
+  [ "${FAKE_DAEMON:-running}" = unreachable ] && exit 1
+  exit 0
+  ;;
 *) exit 99 ;;
 esac
 "#;
@@ -111,6 +115,16 @@ case "$1" in
   -m) printf '%s\n' "${FAKE_UNAME_M:-x86_64}" ;;
   *) exit 1 ;;
 esac
+"#;
+
+const FLOCK: &str = r#"#!/bin/sh
+read -r held < "$FAKE_LOCK_HELD" || held=0
+if [ "$held" -gt 0 ]; then
+  echo $((held - 1)) > "$FAKE_LOCK_HELD"
+  echo 'flock busy' >> "$FAKE_SYSTEMCTL_LOG"
+  exit 1
+fi
+echo 'flock free' >> "$FAKE_SYSTEMCTL_LOG"
 "#;
 
 const MARKER_INSTALLER: &[u8] = b"#!/bin/sh\nprintf '%s\\n' executed > \"$INSTALLER_MARKER\"\n";
@@ -234,6 +248,8 @@ impl Harness {
             &fake_bin.join("systemctl"),
             "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> \"$FAKE_SYSTEMCTL_LOG\"\n",
         );
+        // The daemon's store lock stays held for the next $FAKE_LOCK_HELD checks.
+        script(&fake_bin.join("flock"), FLOCK);
         let harness = Self {
             _temp: temp,
             isolated: root.join("isolated"),
@@ -251,11 +267,12 @@ impl Harness {
         let dir = self.root.join(name);
         fs::create_dir(&dir).unwrap();
         for command in [
-            "awk", "chmod", "cp", "head", "ln", "mkdir", "mktemp", "rm", "sed", "sh",
+            "awk", "chmod", "cp", "head", "ln", "mkdir", "mktemp", "rm", "sed", "seq", "sh",
         ] {
             symlink(which(command), dir.join(command)).unwrap();
         }
-        for command in ["curl", "gh", "uname", "mv", "systemctl"]
+        script(&dir.join("sleep"), "#!/bin/sh\n");
+        for command in ["curl", "gh", "uname", "mv", "systemctl", "flock"]
             .iter()
             .chain(natives)
         {
@@ -1025,39 +1042,92 @@ fn readme_update_restarts_the_daemon_after_the_installer_replaces_it() {
     let h = Harness::new();
     let update = doc_block("README.md", "## Update and uninstall", "(\nset -eu\n");
     let units = h.root.join("home/.config/systemd/user");
-    for (daemon, unit, expected) in [
+    let lock = h.root.join("home/.local/share/codator/.codatord.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let restart = "systemctl --user restart codatord.service\n";
+    // (case, systemd unit, lock file, checks the lock stays held, update succeeds, steps)
+    let cases = [
+        ("systemd", true, true, "1", true, restart),
+        // The old daemon keeps its lock (and socket) for two checks after Stop: the block waits.
         (
-            "running",
+            "spawned",
+            false,
             true,
-            "systemctl --user restart codatord.service\n",
+            "3",
+            true,
+            "flock busy\ndaemon stop\nflock busy\nflock busy\nflock free\n",
         ),
-        ("running", false, "daemon status\ndaemon stop\n"),
-        ("none", false, "daemon status\n"),
-    ] {
+        ("exited", false, true, "0", true, "flock free\n"),
+        ("never started", false, false, "0", true, ""),
+        (
+            "unreachable",
+            false,
+            true,
+            "1",
+            false,
+            "flock busy\ndaemon stop\n",
+        ),
+        (
+            "stuck",
+            false,
+            true,
+            "1000",
+            false,
+            "flock busy\ndaemon stop\n",
+        ),
+    ];
+    for (case, unit, has_lock, held, succeeds, expected) in cases {
+        let _ = fs::remove_file(units.join("codatord.socket"));
         if unit {
             fs::create_dir_all(&units).unwrap();
             fs::write(units.join("codatord.socket"), "").unwrap();
-        } else {
-            let _ = fs::remove_file(units.join("codatord.socket"));
         }
-        let dir = h.dir(&format!("update {daemon} {unit}"));
+        let _ = fs::remove_file(&lock);
+        if has_lock {
+            fs::write(&lock, "").unwrap();
+        }
+        let dir = h.dir(&format!("update {case}"));
         seed(&dir, &["codator", "codatord"]);
-        let order = h.root.join(format!("order {daemon} {unit}"));
+        let order = h.root.join(format!("order {case}"));
+        let held_file = h.root.join(format!("held {case}"));
+        fs::write(&held_file, held).unwrap();
         let order = order.to_str().unwrap();
         let env = [
-            ("FAKE_DAEMON", daemon),
+            (
+                "FAKE_DAEMON",
+                if case == "unreachable" {
+                    case
+                } else {
+                    "running"
+                },
+            ),
+            ("CODATOR_NO_DAEMON", "1"),
+            ("FAKE_LOCK_HELD", held_file.to_str().unwrap()),
             ("FAKE_BINARY_LOG", order),
             ("FAKE_MV_LOG", order),
             ("FAKE_SYSTEMCTL_LOG", order),
         ];
         h.install(&dir, &env, PathMode::Isolated).assert_ok();
-        h.shell(&update, &dir, &env, PathMode::Isolated).assert_ok();
+        let run = h.shell(&update, &dir, &env, PathMode::Isolated);
+        assert_eq!(run.ok, succeeds, "{case}:\n{}", run.output);
+        if case == "stuck" {
+            assert!(
+                run.output.contains("old codatord is still running"),
+                "{}",
+                run.output
+            );
+        }
         let log = fs::read_to_string(order).unwrap();
         let steps: Vec<&str> = log.lines().filter(|line| !line.contains("help")).collect();
-        assert_eq!(
-            steps.join("\n") + "\n",
-            format!("mv codatord\nmv codator\n{expected}"),
-            "{log}"
-        );
+        let steps = steps.join("\n") + "\n";
+        let expected = format!("mv codatord\nmv codator\n{expected}");
+        if case == "stuck" {
+            assert!(
+                steps.starts_with(&expected) && steps.ends_with("flock busy\n"),
+                "{log}"
+            );
+        } else {
+            assert_eq!(steps, expected, "{case}: {log}");
+        }
     }
 }

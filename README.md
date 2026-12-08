@@ -245,19 +245,28 @@ restart it before you rely on the new CLI:
 set -eu
 bin=${CODATOR_INSTALL_DIR:-$HOME/.local/bin}
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+lock=${XDG_DATA_HOME:-$HOME/.local/share}/codator/.codatord.lock
 if [ -e "$units/codatord.socket" ]; then
     systemctl --user restart codatord.service
-elif "$bin/codator" daemon status >/dev/null 2>&1; then
-    "$bin/codator" daemon stop
+elif [ -e "$lock" ] && ! flock -n "$lock" true; then
+    CODATOR_NO_DAEMON=0 "$bin/codator" daemon stop
+    for attempt in $(seq 60); do
+        if flock -n "$lock" true; then exit 0; fi
+        sleep 1
+    done
+    echo 'The old codatord is still running; stop it before using the new CLI' >&2
+    exit 1
 fi
 )
 ~~~
 
 With the user service installed, systemd restarts the daemon from the new file.
 Without it, any running daemon was started by the CLI, and it exits on its own
-only after 15 minutes without connections, and never while it polls. `codator
-daemon stop` ends it, and the next `codator` command starts the new `codatord`.
-On macOS there is no daemon to restart.
+only after 15 minutes without connections, and never while it polls. A running
+daemon holds the store's `.codatord.lock` until it has removed its socket. The
+block stops it and waits up to a minute for that lock, and fails if the daemon
+cannot be asked to stop or does not exit. The next `codator` command then starts
+the new `codatord`. On macOS there is no daemon to restart.
 
 To uninstall, disable the socket and stop the service if installed, then remove
 the two user unit files and run `systemctl --user daemon-reload`. Remove
@@ -283,7 +292,8 @@ install only `codator`. Use `cargo test --locked --workspace` to run the Rust
 tests. For an existing Go installation, follow the
 [cutover runbook](docs/cutover-runbook.md) to switch selectors.
 
-Maintainers can build a platform's release assets with `scripts/release.sh TARGET`.
+Maintainers can build a platform's release assets from a clean checkout of the
+release tag with `RELEASE_TAG="$tag" scripts/release.sh TARGET`.
 See [Releasing Codator](docs/RELEASING.md) for all targets and the packaging and
 signing workflow.
 
