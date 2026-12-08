@@ -12,9 +12,18 @@ including the Rust workspace checks, daemon loopback tests and release builds.
 | macOS Intel | `x86_64-apple-darwin` | `codator-v2-darwin-amd64` |
 | macOS Apple Silicon | `aarch64-apple-darwin` | `codator-v2-darwin-arm64` |
 
-Linux builds use Ubuntu 22.04 runners and the GNU C library. macOS ships the
-daemonless CLI. The package also includes the two optional shortcuts,
-`install.sh`, `LICENSE` and `SHA256SUMS`. See the
+Linux builds use Ubuntu 22.04 runners and link the GNU C library dynamically.
+The binaries from those runners need glibc 2.34 or newer; README states that
+floor, so recheck it when the runner image changes. To check a host, run
+`getconf GNU_LIBC_VERSION`. To check a binary, list the newest glibc symbol
+version it requires (weak references, marked `w`, are optional):
+
+~~~sh
+objdump -T codator-v2-linux-amd64 | awk '$2 != "w"' | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1
+~~~
+
+macOS ships the daemonless CLI. The package also includes the two optional
+shortcuts, `install.sh`, `LICENSE` and `SHA256SUMS`. See the
 [cutover runbook](cutover-runbook.md#install-the-linux-user-service) for
 installing the Linux systemd user units from a checkout.
 
