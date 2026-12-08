@@ -110,24 +110,15 @@ Once verified, remove the staged copies and manifest from the transfer directory
 
 ## State and first launch
 
-On each host, delete the Go selector files and run a Rust refresh before the
-first launch, as required by [provider contract v2](provider-contract-v2.md).
+On each host, preserve the Go selector files for rollback and run a Rust
+refresh before the first launch, as required by [provider contract v2](provider-contract-v2.md).
 Leave native login directories, profile locks and shared MCP settings in place.
 Install the socket units first if you want the refresh to use the managed daemon.
 
 ```sh
 (
 set -eu
-store="$HOME/.local/share/codator"
 bin="$HOME/.local/bin"
-for provider in claude codex; do
-    if [ -d "$store/$provider" ]; then
-        find "$store/$provider" -mindepth 2 -maxdepth 2 \
-            \( -type f -o -type l \) \
-            \( -name .claude-usage.json -o -name .claude-usage.tmp \
-               -o -name .codex-probe.json -o -name .codex-probe.tmp \) -delete
-    fi
-done
 "$bin/codator" status --refresh
 "$bin/codator" daemon status
 )
@@ -144,36 +135,58 @@ callers paused as above. Use a checkout of this repository containing the unit
 files on each host. Run it from a user session with `XDG_RUNTIME_DIR` set.
 For hosts already on Rust, start with this step and skip the binary swaps.
 
+On a host with the socket unit installed, compare the installed service to the
+new template before upgrading. Carry any local settings into the service copy
+you install. The upgrade keeps the installed socket unit and restarts the
+service with the new file. A fresh installation enables the socket after
+stopping any CLI-spawned daemon.
+
 ```sh
 (
 set -eu
 cd "$HOME/code/codator"
 bin="$HOME/.local/bin"
-store=$(realpath -e "$HOME/.local/share/codator")
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-hash=$(printf '%s' "$store" | sha256sum | cut -c1-12)
-socket="${XDG_RUNTIME_DIR:?use a systemd user session}/codator/codatord-$hash.sock"
 
 test -x "$bin/codatord"
-test ! -e "$units/codatord.socket" || { echo 'codatord.socket is already installed' >&2; exit 1; }
-if [ -S "$socket" ]; then
-    "$bin/codator" daemon stop
-    for attempt in $(seq 45); do
-        [ -S "$socket" ] || break
-        sleep 1
-    done
-    test ! -S "$socket" || { echo 'Previous codatord socket still exists' >&2; exit 1; }
-fi
+if [ -f "$units/codatord.socket" ]; then
+    diff -u "$units/codatord.service" contrib/systemd/codatord.service || test "$?" -eq 1
+    install -m 0644 contrib/systemd/codatord.service "$units/codatord.service"
+    systemctl --user daemon-reload
+    systemctl --user restart codatord.service
+else
+    store=$(realpath -e "$HOME/.local/share/codator")
+    hash=$(printf '%s' "$store" | sha256sum | cut -c1-12)
+    socket="${XDG_RUNTIME_DIR:?use a systemd user session}/codator/codatord-$hash.sock"
+    if [ -S "$socket" ]; then
+        if "$bin/codator" daemon status >/dev/null 2>&1; then
+            "$bin/codator" daemon stop
+            for attempt in $(seq 45); do
+                [ -S "$socket" ] || break
+                sleep 1
+            done
+            test ! -S "$socket" || { echo 'Previous codatord socket still exists' >&2; exit 1; }
+        else
+            (umask 077; flock -n "$store/.codatord.lock" rm -f -- "$socket") ||
+                { echo 'Cannot clear stale socket while codatord may still be running' >&2; exit 1; }
+        fi
+    fi
 
-mkdir -p "$units"
-install -m 0644 contrib/systemd/codatord.service "$units/codatord.service"
-sed "s/STORE_HASH/$hash/g" contrib/systemd/codatord.socket > "$units/codatord.socket"
-chmod 0644 "$units/codatord.socket"
-systemctl --user daemon-reload
-systemctl --user enable --now codatord.socket
+    mkdir -p "$units"
+    install -m 0644 contrib/systemd/codatord.service "$units/codatord.service"
+    sed "s/STORE_HASH/$hash/g" contrib/systemd/codatord.socket > "$units/codatord.socket"
+    chmod 0644 "$units/codatord.socket"
+    systemctl --user daemon-reload
+    systemctl --user enable --now codatord.socket
+fi
 "$bin/codator" daemon status
 )
 ```
+
+If daemon status fails against an existing unmanaged socket, the fresh install
+and rollback paths remove the socket only while holding the store's daemon
+lock with `flock`. An unresponsive daemon holding the lock requires operator
+attention.
 
 Expect `"activation": "socket_activated"`. The socket keeps listening after a
 clean `codator daemon stop` and starts a fresh service on the next connection.
@@ -213,7 +226,8 @@ fi
 ## Roll back on either host
 
 Run the pause steps on the worker host or hub host before rolling that host
-back. Each host restores its own `codator.v1`. Kumo #10 can stay deployed.
+back. Each host restores its own `codator.v1` with the retained Go selector
+files in place for the first refresh. Kumo #10 can stay deployed.
 On Go, the advisory preflight skips results with a schema other than 2 or a
 status command error, so the usual post-claim launch handling takes over.
 If #10 itself must be undone, revert it in the Kumo deployment checkout
@@ -234,15 +248,21 @@ if [ -f "$units/codatord.socket" ]; then
     rm -f -- "$units/codatord.socket" "$units/codatord.service"
     systemctl --user daemon-reload
 else
-    hash=$(printf '%s' "$(realpath -e "$store")" | sha256sum | cut -c1-12)
+    store=$(realpath -e "$store")
+    hash=$(printf '%s' "$store" | sha256sum | cut -c1-12)
     socket="${XDG_RUNTIME_DIR:?use the same user session as cutover}/codator/codatord-$hash.sock"
     if [ -S "$socket" ]; then
-        "$bin/codator" daemon stop
-        for attempt in $(seq 45); do
-            [ -S "$socket" ] || break
-            sleep 1
-        done
-        test ! -S "$socket" || { echo 'Previous codatord socket still exists' >&2; exit 1; }
+        if "$bin/codator" daemon status >/dev/null 2>&1; then
+            "$bin/codator" daemon stop
+            for attempt in $(seq 45); do
+                [ -S "$socket" ] || break
+                sleep 1
+            done
+            test ! -S "$socket" || { echo 'Previous codatord socket still exists' >&2; exit 1; }
+        else
+            (umask 077; flock -n "$store/.codatord.lock" rm -f -- "$socket") ||
+                { echo 'Cannot clear stale socket while codatord may still be running' >&2; exit 1; }
+        fi
     fi
 fi
 
@@ -260,12 +280,31 @@ done
 )
 ```
 
-Check for expected eligible accounts before launches or runner restart. Apply
-the same old-state removal and refresh sequence on any later switch back to
-Rust. Before using these steps on a host where Claude single-writer refresh has
-been enabled, reconcile any unfinished refresh through v2 under the provider
-contract. Native credentials and refresh recovery files are outside the
-selector-cache cleanup.
+Check for expected eligible accounts before launches or runner restart. Repeat
+the Rust refresh on any later switch back to Rust. Before using these steps on a
+host where Claude single-writer refresh has been enabled, reconcile any
+unfinished refresh through v2 under the provider contract. Native credentials
+and refresh recovery files are outside the selector-cache cleanup.
+
+## Retire the Go selector files
+
+Run this separately on each host after the owner has closed the rollback window
+and retired the Go selector. It removes only the old selector files.
+
+```sh
+(
+set -eu
+store="$HOME/.local/share/codator"
+for provider in claude codex; do
+    if [ -d "$store/$provider" ]; then
+        find "$store/$provider" -mindepth 2 -maxdepth 2 \
+            \( -type f -o -type l \) \
+            \( -name .claude-usage.json -o -name .claude-usage.tmp \
+               -o -name .codex-probe.json -o -name .codex-probe.tmp \) -delete
+    fi
+done
+)
+```
 
 ## Optional polling and snapshot exchange
 
@@ -301,5 +340,6 @@ and selection, while imported Codex windows are for display.
 
 Both hosts ran without `codatord.json`, so the deployment exercised on-demand
 probes. Background polling and Claude single-writer refresh were unexercised.
-The recorded cutover used CLI-spawned daemons. The systemd migration and live
-rollback in this runbook are operator procedures that remain unexercised.
+The recorded cutover used CLI-spawned daemons. Both hosts later installed the
+earlier socket and service units. The unit upgrade and live rollback in this
+runbook remain unexercised.
