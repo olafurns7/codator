@@ -2,6 +2,12 @@ name: Rust release package
 
 on:
   workflow_call:
+    inputs:
+      release_tag:
+        description: The release tag to build. Empty builds an untagged package that is never released.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -32,6 +38,8 @@ jobs:
     env:
       PLATFORM: ${{ matrix.platform }}
       RUST_TARGET: ${{ matrix.target }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      CODATOR_UNTAGGED_BUILD: ${{ inputs.release_tag == '' && '1' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,6 +74,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      CODATOR_UNTAGGED_BUILD: ${{ inputs.release_tag == '' && '1' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

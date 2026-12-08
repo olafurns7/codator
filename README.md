@@ -4,7 +4,7 @@ Codator lets you keep several [Codex](https://learn.chatgpt.com/docs/codex/cli) 
 
 Claude checks quota for the launch model and ranks eligible accounts by weekly all-model headroom, then model weekly headroom, then session headroom. Status evaluates the default model while showing all reported model windows; `available_at` includes only limits that apply to that model. Codex keeps its minimum-headroom ranking.
 
-Rust v2 runs on Linux and macOS (amd64 and arm64). Linux ships `codator` and `codatord`. macOS ships the CLI and runs daemonless. Codator is not affiliated with OpenAI or Anthropic and does not provide or alter account access.
+Rust v2 runs on Linux and macOS (amd64 and arm64). Linux ships `codator` and `codatord`. macOS ships the CLI and runs daemonless. The Linux release binaries need the GNU C library (glibc) 2.34 or newer, as in Ubuntu 22.04, Debian 12 and RHEL 9; musl systems such as Alpine are unsupported. `getconf GNU_LIBC_VERSION` prints your version. Codator is not affiliated with OpenAI or Anthropic and does not provide or alter account access.
 
 ## Quick start
 
@@ -235,9 +235,38 @@ Do not disable the sandbox or the system-wide namespace restriction.
 
 ## Update and uninstall
 
-To update, run the installer with a newer Rust release tag. If you have the
-Linux user service installed, run `systemctl --user restart codatord.service`
-so it uses the new binary.
+To update, run the step 2 snippet with a newer Rust release tag. The installer
+replaces `codatord` before `codator`, so the new CLI never runs without its
+daemon beside it. A running daemon keeps the old binary until it restarts, so
+restart it before you rely on the new CLI:
+
+~~~sh
+(
+set -eu
+bin=${CODATOR_INSTALL_DIR:-$HOME/.local/bin}
+units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+lock=${XDG_DATA_HOME:-$HOME/.local/share}/codator/.codatord.lock
+if [ -e "$units/codatord.socket" ]; then
+    systemctl --user restart codatord.service
+elif [ -e "$lock" ] && ! flock -n "$lock" true; then
+    CODATOR_NO_DAEMON=0 "$bin/codator" daemon stop
+    for attempt in $(seq 60); do
+        if flock -n "$lock" true; then exit 0; fi
+        sleep 1
+    done
+    echo 'The old codatord is still running; stop it before using the new CLI' >&2
+    exit 1
+fi
+)
+~~~
+
+With the user service installed, systemd restarts the daemon from the new file.
+Without it, any running daemon was started by the CLI, and it exits on its own
+only after 15 minutes without connections, and never while it polls. A running
+daemon holds the store's `.codatord.lock` until it has removed its socket. The
+block stops it and waits up to a minute for that lock, and fails if the daemon
+cannot be asked to stop or does not exit. The next `codator` command then starts
+the new `codatord`. On macOS there is no daemon to restart.
 
 To uninstall, disable the socket and stop the service if installed, then remove
 the two user unit files and run `systemctl --user daemon-reload`. Remove
@@ -263,7 +292,8 @@ install only `codator`. Use `cargo test --locked --workspace` to run the Rust
 tests. For an existing Go installation, follow the
 [cutover runbook](docs/cutover-runbook.md) to switch selectors.
 
-Maintainers can build a platform's release assets with `scripts/release.sh TARGET`.
+Maintainers can build a platform's release assets from a clean checkout of the
+release tag with `RELEASE_TAG="$tag" scripts/release.sh TARGET`.
 See [Releasing Codator](docs/RELEASING.md) for all targets and the packaging and
 signing workflow.
 
