@@ -2,13 +2,13 @@
 
 ## Supported code and releases
 
-Security fixes are developed on main and supported in the latest release. The normal installer is a checksum-only convenience path: it downloads a GitHub release asset and SHA256SUMS over HTTPS and explicitly trusts GitHub and the maintainer's release assets. It does not require gh, and a checksum manifest provides consistency rather than independent authenticity.
+Security fixes are developed on main and supported in the latest release. The normal installer downloads the platform's Rust assets and SHA256SUMS over HTTPS. This path trusts GitHub and the maintainer's release assets and uses checksums to verify consistency.
 
-CODATOR_VERIFY_ATTESTATION=1 enables the optional stronger path. The release workflow attests only SHA256SUMS, which contains the hashes of the eight release payloads. The installer verifies that manifest's attestation against the exact repository, release workflow, tag, source ref, GitHub issuer, and hosted-runner policy, then applies the manifest's unique checksum to the selected binary before staging it. Invalid values, missing bundles, verifier failures, manifest mismatches, and binary checksum failures fail closed. The optional provenance check is available for releases such as v0.9.1; it is not an everyday prerequisite.
+`CODATOR_VERIFY_ATTESTATION=1` enables the optional provenance check. The release workflow attests SHA256SUMS, which contains the hash of each payload. The installer verifies that attestation against the exact repository, release workflow, tag, source ref, GitHub issuer, and hosted-runner policy. It then verifies every selected payload against its unique manifest checksum before staging it. Invalid values, missing bundles, verifier failures, manifest mismatches, and checksum failures fail closed.
 
 ## Optional provenance bootstrap
 
-This recipe uses a real GitHub CLI to verify the downloaded installer's manifest before executing it. It then enables manifest verification again for the binary installer. Set CODATOR_VERSION to a concrete v... tag when overriding the documented v0.9.1 default.
+This recipe uses the GitHub CLI to verify the downloaded installer's manifest before executing it. It then enables manifest verification again for the binaries. Set `CODATOR_VERSION` to the tag of a published Rust release.
 
 ~~~sh
 (
@@ -16,7 +16,7 @@ set -eu
 umask 077
 repo=https://github.com/olafurns7/codator
 repo_slug=olafurns7/codator
-version=${CODATOR_VERSION-v0.9.1}
+version=${CODATOR_VERSION:?set CODATOR_VERSION to a published Rust release tag}
 
 fail() {
   printf '%s\n' "codator secure bootstrap: $*" >&2
@@ -93,7 +93,7 @@ CODATOR_VERSION="$version" CODATOR_VERIFY_ATTESTATION=1 sh "$tmp/install.sh"
 )
 ~~~
 
-The optional attestation proves that GitHub's hosted release workflow approved the maintainer-built files represented by the signed manifest. It does not prove that GitHub built the binaries. The default bootstrap remains intentionally simpler; use this recipe when that additional provenance check is worth the gh dependency.
+The attestation proves that the hosted signing job approved the manifest. The same workflow has a separate build job, and the maintainer supplies the manifest digest from the package they intend to release.
 
 ## Reporting a vulnerability
 

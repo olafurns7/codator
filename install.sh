@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install a Codator release binary on Linux or macOS.
+# Install a Rust Codator release on Linux or macOS.
 set -eu
 umask 077
 
@@ -107,13 +107,17 @@ else
 	fail "HOME is not set; set CODATOR_INSTALL_DIR"
 fi
 
-asset=codator-$platform-$arch
+asset=codator-v2-$platform-$arch
+daemon_asset=
+if [ "$platform" = linux ]; then
+	daemon_asset=codatord-$platform-$arch
+fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/codator.XXXXXX") || fail "cannot create temporary directory"
 stage=
 cleanup() {
 	rm -rf "$tmp"
 	if [ -n "$stage" ]; then
-		rm -f "$stage"
+		rm -rf "$stage"
 	fi
 }
 trap cleanup 0
@@ -124,7 +128,10 @@ download() {
 }
 
 download "$download_base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "cannot download SHA256SUMS"
-download "$download_base/$asset" "$tmp/$asset" || fail "cannot download $asset"
+download "$download_base/$asset" "$tmp/$asset" || fail "cannot download $asset (a Rust v2 release is required)"
+if [ -n "$daemon_asset" ]; then
+	download "$download_base/$daemon_asset" "$tmp/$daemon_asset" || fail "cannot download $daemon_asset"
+fi
 shortcuts=
 if [ "$install_shortcuts" = 1 ]; then
 	shortcuts="cdx cdl"
@@ -166,6 +173,9 @@ END { if (count != 1) exit 1; print value }
 
 # Verify every download before installing any of them.
 verify_asset "$asset"
+if [ -n "$daemon_asset" ]; then
+	verify_asset "$daemon_asset"
+fi
 for shortcut in $shortcuts; do
 	verify_asset "$shortcut"
 done
@@ -173,12 +183,24 @@ done
 mkdir -p "$install_dir" || fail "cannot create $install_dir"
 destination=$install_dir/codator
 [ ! -d "$destination" ] || fail "$destination is a directory"
-stage=$(mktemp "$install_dir/.codator.XXXXXX") || fail "cannot stage installation in $install_dir"
-cp "$tmp/$asset" "$stage" || fail "cannot stage $asset"
-chmod 0755 "$stage" || fail "cannot mark Codator executable"
-mv -f "$stage" "$destination" || fail "cannot install Codator"
-stage=
+daemon_destination=$install_dir/codatord
+if [ -n "$daemon_asset" ]; then
+	[ ! -d "$daemon_destination" ] || fail "$daemon_destination is a directory"
+fi
+stage=$(mktemp -d "$install_dir/.codator.XXXXXX") || fail "cannot stage installation in $install_dir"
 
+stage_binary() {
+	cp "$tmp/$1" "$stage/$2.new" || fail "cannot stage $1"
+	chmod 0755 "$stage/$2.new" || fail "cannot mark $2 executable"
+}
+
+stage_binary "$asset" codator
+if [ -n "$daemon_asset" ]; then
+	stage_binary "$daemon_asset" codatord
+	mv -f "$stage/codatord.new" "$daemon_destination" || fail "cannot install codatord"
+	printf 'Installed codatord at %s\n' "$daemon_destination"
+fi
+mv -f "$stage/codator.new" "$destination" || fail "cannot install Codator"
 printf 'Installed Codator at %s\n' "$destination"
 
 # Replace only files that already wrap Codator; never clobber an unrelated command.
@@ -189,11 +211,8 @@ for shortcut in $shortcuts; do
 		continue
 	fi
 	[ ! -d "$target" ] || fail "$target is a directory"
-	stage=$(mktemp "$install_dir/.$shortcut.XXXXXX") || fail "cannot stage $shortcut in $install_dir"
-	cp "$tmp/$shortcut" "$stage" || fail "cannot stage $shortcut"
-	chmod 0755 "$stage" || fail "cannot mark $shortcut executable"
-	mv -f "$stage" "$target" || fail "cannot install $shortcut"
-	stage=
+	stage_binary "$shortcut" "$shortcut"
+	mv -f "$stage/$shortcut.new" "$target" || fail "cannot install $shortcut"
 	printf 'Installed %s at %s\n' "$shortcut" "$target"
 done
 if [ -n "$shortcuts" ]; then

@@ -22,10 +22,12 @@ On Linux, Codex also needs `bubblewrap` for its sandbox: `sudo apt install bubbl
 
 **2. Install Codator.**
 
+Set `CODATOR_VERSION` to the tag of a published Rust release before running this snippet.
+
 ~~~sh
 (
 set -eu
-version=${CODATOR_VERSION:-v0.10.0}
+version=${CODATOR_VERSION:?set CODATOR_VERSION to a published Rust release tag}
 installer=$(mktemp)
 trap 'rm -f "$installer"' EXIT
 curl -fsSL -o "$installer" "https://github.com/olafurns7/codator/releases/download/$version/install.sh"
@@ -33,7 +35,7 @@ CODATOR_VERSION="$version" sh "$installer"
 )
 ~~~
 
-This installs `codator` into `~/.local/bin`, verifies its checksum, and then runs `codator doctor` for each native CLI it finds. If `~/.local/bin` is not on your `PATH`, the installer prints the line to add to `~/.zshrc` or `~/.bashrc`. To install somewhere else, set `CODATOR_INSTALL_DIR` first.
+The installer verifies the release checksums and installs `codator` into `~/.local/bin`, with `codatord` beside it on Linux. It then runs `codator doctor` for each native CLI it finds. If `~/.local/bin` is missing from your `PATH`, the installer prints the line to add to your shell profile. Set `CODATOR_INSTALL_DIR` to install elsewhere. From a current checkout, `sh install.sh` uses the latest published release by default and requires Rust v2 assets.
 
 **3. Sign in to each account under a label.**
 
