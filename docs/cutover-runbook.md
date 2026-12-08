@@ -234,6 +234,35 @@ If #10 itself must be undone, revert it in the Kumo deployment checkout
 (`git -C "$HOME/code/kumo" revert --no-edit 998c001`) and resolve any conflicts
 before restarting the runner.
 
+The Go binary comes from the host's own `codator.v1`, never from this
+repository, which no longer contains the Go source. If a host lost its
+`codator.v1`, restore the last published Go release,
+[v0.10.2](https://github.com/olafurns7/codator/releases/tag/v0.10.2), as
+`codator.v1` first. That release predates the Claude model-hint fixes of
+[#40](https://github.com/olafurns7/codator/pull/40) and
+[#43](https://github.com/olafurns7/codator/pull/43), so it can behave
+differently from a backup built from later Go source.
+
+```sh
+(
+set -eu
+bin="$HOME/.local/bin"
+test ! -e "$bin/codator.v1"
+case "$(uname -m)" in
+    x86_64) asset=codator-linux-amd64 ;;
+    aarch64) asset=codator-linux-arm64 ;;
+    *) echo 'No Go release for this architecture' >&2; exit 1 ;;
+esac
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+release=https://github.com/olafurns7/codator/releases/download/v0.10.2
+curl -fsSL -o "$tmp/SHA256SUMS" "$release/SHA256SUMS"
+curl -fsSL -o "$tmp/$asset" "$release/$asset"
+(cd "$tmp" && grep " $asset\$" SHA256SUMS | sha256sum -c -)
+install -m 0755 "$tmp/$asset" "$bin/codator.v1"
+)
+```
+
 ```sh
 (
 set -eu
