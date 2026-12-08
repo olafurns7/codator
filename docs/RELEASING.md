@@ -82,6 +82,7 @@ failed check, before anything is uploaded:
 dist=$(mktemp -d)
 (
 set -eu
+test -d "$dist" # stop here if mktemp failed and dist is empty
 test "$(gh run view "$build_run" --repo olafurns7/codator \
   --json workflowName,event,headBranch,headSha,conclusion \
   --jq '[.workflowName, .event, .headBranch, .headSha, .conclusion] | join(" ")')" = \
