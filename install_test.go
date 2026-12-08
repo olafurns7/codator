@@ -22,22 +22,29 @@ func TestInstallScript(t *testing.T) {
 		os      string
 		machine string
 		asset   string
+		daemon  string
 	}{
-		{"Linux amd64", "Linux", "x86_64", "codator-linux-amd64"},
-		{"Linux arm64", "Linux", "aarch64", "codator-linux-arm64"},
-		{"macOS Intel", "Darwin", "amd64", "codator-darwin-amd64"},
-		{"macOS Apple Silicon", "Darwin", "arm64", "codator-darwin-arm64"},
+		{"Linux amd64", "Linux", "x86_64", "codator-v2-linux-amd64", "codatord-linux-amd64"},
+		{"Linux arm64", "Linux", "aarch64", "codator-v2-linux-arm64", "codatord-linux-arm64"},
+		{"macOS Intel", "Darwin", "amd64", "codator-v2-darwin-amd64", ""},
+		{"macOS Apple Silicon", "Darwin", "arm64", "codator-v2-darwin-arm64", ""},
 	}
 	assets := make(map[string][]byte, len(targets))
 	var sums strings.Builder
+	linuxSums := ""
 	for _, target := range targets {
 		asset := []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_BINARY_LOG\"\ncase \"${1:-}\" in\n--help|help)\n  printf '%s\\n' 'Usage:' '  codator doctor [codex|claude]'\n  exit 0\n  ;;\ndoctor)\n  printf '%s\\n' \"$*\" >> \"$FAKE_DOCTOR_LOG\"\n  [ \"${FAKE_DOCTOR_RESULT:-ok}\" = fail ] && exit 1\n  exit 0\n  ;;\n*) exit 99 ;;\nesac\n")
 		assets[target.asset] = asset
-		if err := os.WriteFile(filepath.Join(fixture, target.asset), asset, 0700); err != nil {
-			t.Fatal(err)
+		targetSums := writeInstallPayload(t, fixture, target.asset, asset)
+		if target.daemon != "" {
+			daemon := []byte("#!/bin/sh\nexit 99 # " + target.daemon + "\n")
+			assets[target.daemon] = daemon
+			targetSums += writeInstallPayload(t, fixture, target.daemon, daemon)
 		}
-		sum := sha256.Sum256(asset)
-		fmt.Fprintf(&sums, "%x  %s\n", sum, target.asset)
+		sums.WriteString(targetSums)
+		if target.asset == "codator-v2-linux-amd64" {
+			linuxSums = targetSums
+		}
 	}
 	for _, shortcut := range []string{"cdx", "cdl"} {
 		body := []byte("#!/bin/sh\nexec codator " + shortcut + " \"$@\"\n")
@@ -64,25 +71,20 @@ func TestInstallScript(t *testing.T) {
 	if err := os.Mkdir(legacyFixture, 0700); err != nil {
 		t.Fatal(err)
 	}
-	legacyAsset := []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_BINARY_LOG\"\ncase \"${1:-}\" in\n--help|help)\n  printf '%s\\n' 'Usage:' '  codator status [codex|claude]'\n  exit 0\n  ;;\ndoctor) exit 2 ;;\n*) exit 99 ;;\nesac\n")
-	if err := os.WriteFile(filepath.Join(legacyFixture, "codator-linux-amd64"), legacyAsset, 0700); err != nil {
-		t.Fatal(err)
-	}
-	legacySum := sha256.Sum256(legacyAsset)
-	if err := os.WriteFile(filepath.Join(legacyFixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  codator-linux-amd64\n", legacySum)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(legacyFixture, "attestations.jsonl"), []byte("signed legacy bundle\n"), 0600); err != nil {
+	legacyAsset := []byte("#!/bin/sh\nprintf '%s\\n' Go >> \"$FAKE_BINARY_LOG\"\n")
+	legacySums := writeInstallPayload(t, legacyFixture, "codator-linux-amd64", legacyAsset)
+	legacySums += writeInstallPayload(t, legacyFixture, "codator-darwin-amd64", legacyAsset)
+	if err := os.WriteFile(filepath.Join(legacyFixture, "SHA256SUMS"), []byte(legacySums), 0600); err != nil {
 		t.Fatal(err)
 	}
 	unsignedFixture := filepath.Join(root, "unsigned-fixture")
 	if err := os.Mkdir(unsignedFixture, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(unsignedFixture, "codator-linux-amd64"), legacyAsset, 0700); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"codator-v2-linux-amd64", "codatord-linux-amd64"} {
+		writeInstallPayload(t, unsignedFixture, name, assets[name])
 	}
-	if err := os.WriteFile(filepath.Join(unsignedFixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  codator-linux-amd64\n", legacySum)), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(unsignedFixture, "SHA256SUMS"), []byte(linuxSums), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -141,13 +143,19 @@ case "${FAKE_CURL_MODE:-}" in
   missingbundle)
     case "$url" in */attestations.jsonl) exit 22 ;; esac
     ;;
+  tampered-daemon)
+    case "$url" in */codatord-*) printf '%s\n' corrupt > "$out"; exit 0 ;; esac
+    ;;
+  missing-daemon)
+    case "$url" in */codatord-*) exit 22 ;; esac
+    ;;
   tampered-shortcut)
     case "$url" in */cdl) printf '%s\n' corrupt > "$out"; exit 0 ;; esac
     ;;
 esac
 asset=${url##*/}
 case "$asset" in
-  cdx|cdl|SHA256SUMS|attestations.jsonl|install.sh|codator-linux-amd64|codator-linux-arm64|codator-darwin-amd64|codator-darwin-arm64)
+  cdx|cdl|SHA256SUMS|attestations.jsonl|install.sh|codator-linux-amd64|codator-darwin-amd64|codatord-linux-amd64|codatord-linux-arm64|codator-v2-linux-amd64|codator-v2-linux-arm64|codator-v2-darwin-amd64|codator-v2-darwin-arm64)
     cp "$FAKE_RELEASE_FIXTURE/$asset" "$out"
     ;;
   *) exit 22 ;;
@@ -438,12 +446,12 @@ esac
 			t.Fatalf("installer did not run doctor for installed native CLIs: %q err=%v", log, err)
 		}
 		got, err := os.ReadFile(filepath.Join(installDir, "codator"))
-		if err != nil || string(got) != string(assets["codator-linux-amd64"]) {
+		if err != nil || string(got) != string(assets["codator-v2-linux-amd64"]) {
 			t.Fatalf("installed binary = %q, err %v", got, err)
 		}
 		assertNoGitHubCLICall(t, filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+".gh-log"))
 		log, err := os.ReadFile(filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+".curl-log"))
-		if err != nil || !strings.Contains(string(log), "/download/v9.9.9/codator-linux-amd64") || !strings.Contains(string(log), "/download/v9.9.9/SHA256SUMS") || strings.Contains(string(log), "/download/v9.9.9/attestations.jsonl") {
+		if err != nil || !strings.Contains(string(log), "/download/v9.9.9/codator-v2-linux-amd64") || !strings.Contains(string(log), "/download/v9.9.9/SHA256SUMS") || strings.Contains(string(log), "/download/v9.9.9/attestations.jsonl") {
 			t.Fatalf("pinned release URL was not requested: %q, err %v", log, err)
 		}
 		var pathCommand string
@@ -468,7 +476,7 @@ esac
 		}
 		assertNoGitHubCLICall(t, filepath.Join(root, "piped.gh-log"))
 		piped, err := os.ReadFile(filepath.Join(pipedDir, "codator"))
-		if err != nil || string(piped) != string(assets["codator-linux-amd64"]) {
+		if err != nil || string(piped) != string(assets["codator-v2-linux-amd64"]) {
 			t.Fatalf("piped installed binary = %q, err %v", piped, err)
 		}
 	})
@@ -518,13 +526,18 @@ esac
 			if err != nil {
 				t.Fatalf("installer failed: %v\n%s", err, output)
 			}
-			got, readErr := os.ReadFile(filepath.Join(dir, "codator"))
-			if readErr != nil || string(got) != string(assets[target.asset]) {
-				t.Fatalf("installed %s = %q, err %v", target.asset, got, readErr)
-			}
+			assertInstalledPayload(t, dir, "codator", assets[target.asset])
 			log, logErr := os.ReadFile(filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+".curl-log"))
 			if logErr != nil || !strings.Contains(string(log), "/"+target.asset) {
 				t.Fatalf("asset URL was not requested: %q, err %v", log, logErr)
+			}
+			if target.daemon != "" {
+				assertInstalledPayload(t, dir, "codatord", assets[target.daemon])
+				if !strings.Contains(string(log), "/"+target.daemon) {
+					t.Fatalf("daemon URL was not requested: %q", log)
+				}
+			} else if _, err := os.Lstat(filepath.Join(dir, "codatord")); !os.IsNotExist(err) || strings.Contains(string(log), "/codatord-") {
+				t.Fatalf("macOS requested or installed codatord: %q, stat %v", log, err)
 			}
 		})
 	}
@@ -567,25 +580,52 @@ esac
 		}
 	})
 
-	t.Run("older release skips unsupported doctor", func(t *testing.T) {
-		dir := filepath.Join(root, "legacy-release")
-		output, err := run(t, dir, map[string]string{
-			"CODATOR_VERSION":      "v0.2.0",
-			"FAKE_GH_EXPECTED_TAG": "v0.2.0",
-			"FAKE_RELEASE_FIXTURE": legacyFixture,
-		}, false)
-		if err != nil {
-			t.Fatalf("legacy installer failed: %v\n%s", err, output)
-		}
-		if !strings.Contains(output, "does not support doctor; skipping prerequisite checks") || strings.Contains(output, "Checking codex prerequisites") {
-			t.Fatalf("legacy installer output=%q", output)
-		}
-		assertNoGitHubCLICall(t, filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+".gh-log"))
-		got, err := os.ReadFile(filepath.Join(dir, "codator"))
-		if err != nil || string(got) != string(legacyAsset) {
-			t.Fatalf("legacy installed binary=%q err=%v", got, err)
-		}
-	})
+	for _, platform := range []string{"Linux", "Darwin"} {
+		t.Run("Go release is rejected on "+platform, func(t *testing.T) {
+			dir := filepath.Join(root, "legacy-release-"+platform)
+			output, err := run(t, dir, map[string]string{
+				"CODATOR_VERSION":      "v0.10.2",
+				"FAKE_RELEASE_FIXTURE": legacyFixture,
+				"FAKE_UNAME_S":         platform,
+			}, false)
+			if err == nil || !strings.Contains(output, "a Rust v2 release is required") {
+				t.Fatalf("legacy installer error=%v output=%q", err, output)
+			}
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Fatalf("legacy release touched install directory: %v", err)
+			}
+			assertNoBinaryExecution(t, filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+".binary-log"))
+		})
+	}
+
+	for _, mode := range []string{"missing-daemon", "tampered-daemon", "daemon-directory"} {
+		t.Run(mode+" leaves existing binaries in place", func(t *testing.T) {
+			dir := t.TempDir()
+			old := []byte("existing binary\n")
+			writeInstallFixture(t, filepath.Join(dir, "codator"), string(old))
+			daemon := filepath.Join(dir, "codatord")
+			if mode == "daemon-directory" {
+				if err := os.Mkdir(daemon, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeInstallFixture(t, daemon, string(old))
+			}
+			output, err := run(t, dir, map[string]string{"FAKE_CURL_MODE": mode}, false)
+			if err == nil || !strings.Contains(output, "codatord") {
+				t.Fatalf("installer error=%v output=%q", err, output)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "codator")); err != nil || string(got) != string(old) {
+				t.Fatalf("changed existing CLI to %q, err %v", got, err)
+			}
+			if mode != "daemon-directory" {
+				if got, err := os.ReadFile(daemon); err != nil || string(got) != string(old) {
+					t.Fatalf("changed existing daemon to %q, err %v", got, err)
+				}
+			}
+			assertNoBinaryExecution(t, filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+".binary-log"))
+		})
+	}
 
 	t.Run("no native provider gives a next step", func(t *testing.T) {
 		dir := filepath.Join(root, "no-provider")
@@ -635,7 +675,7 @@ esac
 			t.Fatalf("installer failed with only shasum available: %v\n%s", err, output)
 		}
 		got, readErr := os.ReadFile(filepath.Join(dir, "codator"))
-		if readErr != nil || string(got) != string(assets["codator-darwin-arm64"]) {
+		if readErr != nil || string(got) != string(assets["codator-v2-darwin-arm64"]) {
 			t.Fatalf("fallback installed binary = %q, err %v", got, readErr)
 		}
 		log, logErr := os.ReadFile(shasumLog)
@@ -686,7 +726,7 @@ esac
 		}
 		tamperedSum := sha256.Sum256(tamperedAsset)
 		tamperedSumsPath := filepath.Join(root, "tampered-SHA256SUMS")
-		if err := os.WriteFile(tamperedSumsPath, []byte(fmt.Sprintf("%x  codator-linux-amd64\n", tamperedSum)), 0600); err != nil {
+		if err := os.WriteFile(tamperedSumsPath, []byte(fmt.Sprintf("%x  codator-v2-linux-amd64\n", tamperedSum)), 0600); err != nil {
 			t.Fatal(err)
 		}
 		dir := filepath.Join(root, "tampered destination")
@@ -900,12 +940,13 @@ func TestREADMEBootstrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	asset := []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_BINARY_LOG\"\ncase \"${1:-}\" in\n--help|help)\n  printf '%s\\n' 'Usage:' '  codator doctor [codex|claude]'\n  exit 0\n  ;;\ndoctor)\n  printf '%s\\n' \"$*\" >> \"$FAKE_DOCTOR_LOG\"\n  exit 0\n  ;;\n*) exit 99 ;;\nesac\n")
-	if err := os.WriteFile(filepath.Join(fixture, "codator-linux-amd64"), asset, 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(fixture, "codator-v2-linux-amd64"), asset, 0700); err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(asset)
+	binarySums := fmt.Sprintf("%x  codator-v2-linux-amd64\n", sha256.Sum256(asset))
+	binarySums += writeInstallPayload(t, fixture, "codatord-linux-amd64", []byte("#!/bin/sh\nexit 99\n"))
 	installSum := sha256.Sum256(installScript)
-	if err := os.WriteFile(filepath.Join(fixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  install.sh\n%x  codator-linux-amd64\n", installSum, sum)), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(fixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  install.sh\n%s", installSum, binarySums)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(fixture, "attestations.jsonl"), []byte("signed bootstrap bundle\n"), 0600); err != nil {
@@ -944,7 +985,7 @@ case "${FAKE_CURL_MODE:-}" in
 esac
 asset=${url##*/}
 case "$asset" in
-  install.sh|attestations.jsonl|SHA256SUMS|codator-linux-amd64) cp "$FAKE_RELEASE_FIXTURE/$asset" "$out" ;;
+  install.sh|attestations.jsonl|SHA256SUMS|codator-v2-linux-amd64|codatord-linux-amd64) cp "$FAKE_RELEASE_FIXTURE/$asset" "$out" ;;
   *) exit 22 ;;
 esac
 `)
@@ -1002,6 +1043,7 @@ esac
 	name := "readme-bootstrap"
 	env := buildEnv(os.Environ(), []string{"CODATOR_VERSION", "CODATOR_INSTALL_DIR"}, map[string]string{
 		"CODATOR_INSTALL_DIR":  installDir,
+		"CODATOR_VERSION":      "v9.9.9",
 		"FAKE_BINARY_LOG":      filepath.Join(root, name+".binary-log"),
 		"FAKE_CURL_LOG":        filepath.Join(root, name+".curl-log"),
 		"FAKE_DOCTOR_LOG":      filepath.Join(root, name+".doctor-log"),
@@ -1026,7 +1068,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(log), "releases/latest") || strings.Contains(string(log), "/releases/latest/download") || !strings.Contains(string(log), "/download/v0.10.0/install.sh") || strings.Contains(string(log), "/download/v0.10.0/attestations.jsonl") || !strings.Contains(string(log), "/download/v0.10.0/SHA256SUMS") || !strings.Contains(string(log), "/download/v0.10.0/codator-linux-amd64") {
+	if strings.Contains(string(log), "releases/latest") || strings.Contains(string(log), "/releases/latest/download") || !strings.Contains(string(log), "/download/v9.9.9/install.sh") || strings.Contains(string(log), "/download/v9.9.9/attestations.jsonl") || !strings.Contains(string(log), "/download/v9.9.9/SHA256SUMS") || !strings.Contains(string(log), "/download/v9.9.9/codator-v2-linux-amd64") {
 		t.Fatalf("README bootstrap mixed release URLs: %q", log)
 	}
 	assertNoGitHubCLICall(t, filepath.Join(root, name+".gh-log"))
@@ -1079,7 +1121,7 @@ esac
 				t.Fatal(err)
 			}
 			markerSum := sha256.Sum256(markerInstaller)
-			if err := os.WriteFile(filepath.Join(fixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  install.sh\n%x  codator-linux-amd64\n", markerSum, sum)), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(fixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  install.sh\n%s", markerSum, binarySums)), 0600); err != nil {
 				t.Fatal(err)
 			}
 			dir := filepath.Join(root, "secure rejected")
@@ -1126,7 +1168,7 @@ esac
 			if err := os.WriteFile(filepath.Join(fixture, "install.sh"), mismatchInstaller, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(fixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  install.sh\n%x  codator-linux-amd64\n", installSum, sum)), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(fixture, "SHA256SUMS"), []byte(fmt.Sprintf("%x  install.sh\n%s", installSum, binarySums)), 0600); err != nil {
 				t.Fatal(err)
 			}
 			mismatchEnv := buildEnv(secureEnv, nil, map[string]string{
@@ -1251,5 +1293,26 @@ func writeInstallFixture(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0700); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func writeInstallPayload(t *testing.T, dir, name string, payload []byte) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), payload, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%x  %s\n", sha256.Sum256(payload), name)
+}
+
+func assertInstalledPayload(t *testing.T, dir, name string, expected []byte) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0755 {
+		t.Fatalf("%s must be an executable regular file: %v, %v", name, info, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(expected) {
+		t.Fatalf("installed %s = %q, err %v", name, got, err)
 	}
 }

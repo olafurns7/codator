@@ -1,8 +1,21 @@
 [Unit]
 Description=Codator daemon
 Requires=codatord.socket
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
+Type=simple
 ExecStart=%h/.local/bin/codatord
 # Set this for a custom store and substitute its hash in codatord.socket.
 # Environment=XDG_DATA_HOME=/absolute/path/to/data
+UMask=0077
+Restart=on-failure
+RestartSec=2s
+# An in-flight refresh can spend 30s in HTTP and another 7.5s on the storage lock.
+TimeoutStopSec=45s
+KillMode=mixed
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=codatord

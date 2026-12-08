@@ -1,10 +1,10 @@
 # Codator
 
-Codator lets you keep several [Codex](https://learn.chatgpt.com/docs/codex/cli) and [Claude Code](https://code.claude.com/docs/en/setup) subscription accounts side by side and start whichever one has the most quota left. Each account gets a local label (such as `personal` or `work`). Before a launch, Codator reads the native CLI's usage data and picks the eligible label with the most headroom. You can also choose one yourself.
+Codator lets you keep several [Codex](https://learn.chatgpt.com/docs/codex/cli) and [Claude Code](https://code.claude.com/docs/en/setup) subscription accounts side by side and start whichever one has the most quota left. Each account gets a local label (such as `personal` or `work`). Before a launch, Codator checks quota and picks the eligible account with the most headroom. You can also choose one yourself.
 
 Claude checks quota for the launch model and ranks eligible accounts by weekly all-model headroom, then model weekly headroom, then session headroom. Status evaluates the default model while showing all reported model windows; `available_at` includes only limits that apply to that model. Codex keeps its minimum-headroom ranking.
 
-It runs on Linux and macOS (amd64 and arm64). Codator is not affiliated with OpenAI or Anthropic and does not provide or alter account access.
+Rust v2 runs on Linux and macOS (amd64 and arm64). Linux ships `codator` and `codatord`. macOS ships the CLI and runs daemonless. Codator is not affiliated with OpenAI or Anthropic and does not provide or alter account access.
 
 ## Quick start
 
@@ -22,10 +22,12 @@ On Linux, Codex also needs `bubblewrap` for its sandbox: `sudo apt install bubbl
 
 **2. Install Codator.**
 
+Set `CODATOR_VERSION` to the tag of a published Rust release before running this snippet.
+
 ~~~sh
 (
 set -eu
-version=${CODATOR_VERSION:-v0.10.0}
+version=${CODATOR_VERSION:?set CODATOR_VERSION to a published Rust release tag}
 installer=$(mktemp)
 trap 'rm -f "$installer"' EXIT
 curl -fsSL -o "$installer" "https://github.com/olafurns7/codator/releases/download/$version/install.sh"
@@ -33,7 +35,7 @@ CODATOR_VERSION="$version" sh "$installer"
 )
 ~~~
 
-This installs `codator` into `~/.local/bin`, verifies its checksum, and then runs `codator doctor` for each native CLI it finds. If `~/.local/bin` is not on your `PATH`, the installer prints the line to add to `~/.zshrc` or `~/.bashrc`. To install somewhere else, set `CODATOR_INSTALL_DIR` first.
+The installer verifies the release checksums and installs `codator` into `~/.local/bin`, with `codatord` beside it on Linux. It then runs `codator doctor` for each native CLI it finds. If `~/.local/bin` is missing from your `PATH`, the installer prints the line to add to your shell profile. Set `CODATOR_INSTALL_DIR` to install elsewhere. From a current checkout, `sh install.sh` uses the latest published release by default and requires Rust v2 assets.
 
 **3. Sign in to each account under a label.**
 
@@ -99,8 +101,10 @@ export CODATOR_SHIMS=1
 codator login codex|claude NAME [-- native-login-options]
 codator codex  [--account NAME] [native arguments]
 codator claude [--account NAME] [native arguments]
-codator status [--json] [--refresh] [codex|claude]
+codator status [--json] [--refresh] [--model MODEL] [codex|claude]
 codator status --watch [codex|claude]
+codator daemon status|stop
+codator snapshot export | import FILE [--hold SECONDS]
 codator doctor [codex|claude]
 codator mcp login SERVER [--account NAME] [--timeout 30m] [--scopes a,b]
 codator mcp share
@@ -114,50 +118,54 @@ codator codex --account personal exec -- "explain this repository"
 
 `doctor` is read-only. It checks that the native CLI and, on Linux, the Codex sandbox work. It never changes accounts or credentials.
 
-Add `--json` to `codator status` for one versioned JSON document with UTC timestamps. The flag can appear before or after the optional provider.
+Add `--json` to `codator status` for schema 2 JSON with UTC timestamps. Use
+`codator status --json --model opus claude` to evaluate Claude eligibility for a
+specific model. A null `available_at` means there is no known retry time.
 
-Use `codator status --watch [codex|claude]` to keep the same boxed tables open. It requires terminal input/output and a nonempty `TERM` other than `dumb`; `NO_COLOR` keeps bars and dots without color. `--watch` cannot be combined with `--json` or `--refresh`. Watch collections, including manual `r`, honor normal per-account cooldowns and auth denials; use one-shot `status --refresh` for an owner-forced probe.
+`codator status --watch [codex|claude]` redraws every five seconds without the
+old interactive keys. Use Ctrl-C to exit. Watch runs ordinary status checks and
+cannot be combined with `--json`, `--refresh` or `--model`.
 
-- `r` uses the shared refresh gate; repeated presses are discarded. The first usable view collects immediately, then waits at least 300 seconds after successful completion or 60 seconds after command-error cleanup. Scroll, resize and redraw do not probe.
-- Arrows and `h`/`l` scroll the intrinsic tables vertically/horizontally; PgUp/PgDn and Home/End reach all accounts, columns and notes. A terminal smaller than 20 columns by 8 rows defers new collections until resized.
-- `[`/`]` select an account; Enter opens/closes its full detail. At 132x18 or larger, table and detail share the body and Tab switches focus; smaller panes show detail in the full body. Selecting reveals the ACCOUNT column; manual scrolling stays available. Busy means profile-lock contention, not an active session.
-- `s` cycles label/headroom/nearest-reset ordering within providers; `p` cycles loaded-provider filters and `f` state filters. `/` edits a case-insensitive account-name substring (128 UTF-8 bytes): Enter applies, Ctrl-G cancels, Ctrl-U clears and Backspace removes a grapheme. In name entry q/r/h/l are text; Esc/Ctrl-C still quit. Filters intersect, affect only the view and never change the unfiltered next-account estimate or collect other providers. Sort order updates on snapshots/control changes, while freshness labels keep updating between them.
-- `t` opens the filtered reset timeline; `a` opens the unfiltered availability overview. Press the active view key to return to tables. In overview, `[`/`]` choose a provider/state bucket and Enter applies it, clears the name filter and returns to tables. Counts describe recorded rows; fresh launchable/headroom/reset aggregates require qualified provider/account observations. Window reset, denial-until and available-at stay distinct; passed times await fresh data and unknown timestamps stay unknown. These controls add no probes.
-- `g` opens session sparklines of **used percent**; `c` opens the snapshot change feed. The active view key returns to tables. These are observations from completed polls, not live activity: intervening activity is unknown and busy means profile-lock contention. Codex points use collection-start UTC; Claude points use `ObservedAt`, so cached observations do not repeat. Spaces mark gaps and `|` starts a segment after reset changes, decreases or missing data; there is no interpolation or inferred replenishment. Filters only affect display.
-- History is memory-only and ends on quit: at most 128 series with 72 slots each, 128 semantic summaries (including provider baselines), and 128 changes. Raw identity components over 256 bytes or ambiguous duplicate labels are explicitly untracked; retained display text is capped at 512 bytes. Oldest updated records are evicted deterministically. Incomplete/failed/unknown snapshots cannot prove absence; first, omitted and evicted returns establish baselines. After identity/summary omissions, addition events remain baseline-only for this run. Feed events ignore countdown/probe-time churn and unchanged quota observations. Narrow prose, headers and footers show an ellipsis when clipped; horizontal scrolling reveals full body data.
-- Smaller panes keep table borders closed while interiors scroll; `…` marks clipped detail, whose full text remains reachable with horizontal scrolling. Identical displayed timestamps share their event labels and are marked `same UTC second`; differing displayed times remain separate.
-- `q`, Esc or Ctrl-C quits and restores the terminal. Collection has a 120-second deadline; cancellation cleanup is bounded to five further seconds. Uncertain cleanup disables later refreshes and warns after terminal restoration; detached descendants are not guaranteed removed.
-
-Watch retains the last successful snapshot after a command error and labels stale data. Source collection time, Claude observation age and successful completion remain separate; a completed collection does not make cached quota fresh. Next-account text is only a fresh-snapshot estimate, with Claude's all-model caveat; a later launch can choose differently. Unknown/busy rows remain unknown, and passing a reset does not invent fresh quota.
-
-The gate covers one continuously running view. Restarts, other views/hosts and ordinary status calls can add probes; five minutes is not a vendor polling guarantee. Existing native probes may update authentication and local lock/usage-cache state. Watch adds no provider requests or account commands beyond status collection.
+`WatchSubscribe` IPC and the interactive TUI are unimplemented.
 
 ## How accounts are chosen
 
-Automatic selection skips accounts that are busy, exhausted, spend-capped, not on a subscription, or have unknown quota. `codator status` draws one panel per provider with one row per account: a dot before the name, then a bar for every usage limit with the percent remaining and the time until it resets. `●` means the account can launch, `○` means it cannot (exhausted, unknown or skipped), and `◐` means it is busy. On a terminal the dot is green, yellow on credits or busy, red when exhausted and dim otherwise. A busy, unknown or skipped account with no usage to show says so in place of the bars. A Codex account whose included usage is exhausted but has a Codex credit balance stays eligible on credits; automatic selection uses it only when no other eligible account has included usage left, and status shows `on credits` and the balance. The Claude panel title says how long ago the oldest usage snapshot was taken. Status colors the output only on a terminal, and never when `NO_COLOR` is set or `TERM` is `dumb`.
+Automatic selection uses verified subscriptions with fresh quota for the
+requested model. Each status row shows the account state and any known quota
+windows. A busy row means a Codator operation holds the account lock. A
+previously verified subscription may be selected explicitly with `--account`
+during a probe outage if it has no applicable auth or quota denial. An exhausted
+Codex account with usable credits stays eligible with zero headroom.
 
-Claude Code records when a login ends, and a new `codator login claude NAME` is the way to move that date. Where the date is in the profile (Linux), `codator status` shows the days left in a `LOGIN` column, `status --json` reports it as `login_expires_at`, and `codator doctor claude` prints one line per account. With 3 days or less left, status and doctor add the renewal command and a launch prints one extra line; none of this blocks a launch, changes which account is selected, or fails `doctor`. On macOS the login lives in the keychain, which Codator does not read, so the date is unknown there: status shows nothing and doctor says `login expiry unknown`.
+Claude evaluates the requested model or the account's default and applies all
+model windows if it cannot resolve the model. The CLI caches usable Claude
+usage for five minutes. Codex probes quota on demand.
 
-~~~text
-╭─ codex ─────────────────────────────────────────────────────────╮
-│ ACCOUNT   EMAIL           WEEKLY                   CREDITS  RST │
-│ ● codex1  a@example.com   ██████████ 100% 6d 21h  41366.80      │
-│ ● codex2  bb@example.com  ████████▌░  85% 6d 21h   2974.40    1 │
-│ ◐ codex3                  busy                                  │
-╰─────────────────────────────────────────────────────────────────╯
-~~~
+Use `codator status --refresh [codex|claude]` to retry a cached result or
+remembered login failure. It still honors profile locks and the manual retry
+interval. Direct Claude requests also honor the daemon's request budget and
+429 wait. Where Claude login expiry is available, status and
+`codator doctor claude` report it. See [Provider contract v2](docs/provider-contract-v2.md)
+for selection, rate-limit and auth rules.
 
-A dim line under an account explains anything a cell cannot, such as why it is skipped:
+## Linux daemon
 
-- **busy:** another Codator command, such as a login, holds that profile's lock.
-- **unknown:** Codator could not read reliable usage data. Automatic selection skips it. An explicit `--account` can still launch a previously verified subscription during a transport failure or probe cooldown, with unknown quota. Known login failures and exhausted quota remain blocked.
-- **cooldown (Claude):** Codator is waiting before it retries a usage probe that failed.
+The CLI connects to the daemon for the current store and starts its sibling
+`codatord` on demand by default. `codator daemon status` reports its mode and
+`codator daemon stop` shuts down the current process. Set `CODATOR_NO_DAEMON=1`
+to use the CLI's daemonless path for an invocation.
 
-Codator counts Claude's session and weekly limits separately from its model-specific weekly limits. It checks a recognized `--model`, or for a plain launch, each account's `ANTHROPIC_MODEL`, saved `settings.json` model, or `ANTHROPIC_DEFAULT_MODEL` in that order. With no model override, it uses a bounded local `claude --version` check to recognize the Opus default in Claude Code 2.1.280 and later 2.1.x releases. An exhausted Fable limit therefore does not block a known Opus launch. Older or unrecognized versions, unfamiliar models, conflicting settings, and ambiguous native arguments keep the conservative all-model check. Codator forwards native arguments unchanged and never sets or enforces spending caps.
+Use the supplied systemd user socket and service to let systemd activate the
+daemon and keep its output in the user journal. The socket name depends on the
+canonical store path. Install the units with the commands in the
+[cutover runbook](docs/cutover-runbook.md#install-the-linux-user-service).
 
-Claude usage is cached on disk per account for 5 minutes after success. Network errors, timeouts, malformed or unknown answers, and interrupted probe reservations retry after 60 seconds. Only a provider rate-limit error (429 or equivalent) uses the 15-minute fallback; a supplied Retry-After sets the retry deadline instead. Login failures remain blocked until you run the exact `codator login claude NAME` command shown in status and launch errors, or a forced refresh verifies recovery. Codex shows `codator login codex NAME` for the same auth failures and remembers them without adding a usage cache.
-
-Use `codator status --refresh [codex|claude]` (also with `--json`) to bypass Claude's normal cooldown or retry a remembered login failure. Forced retries have a 10-second minimum interval; profile locks and durable reservations prevent concurrent Claude probes. Codex usage probes already run live, so it needs that interval only when refreshing a remembered auth failure. Automatic selection continues to skip unknown usage. During a network outage, `codator claude --account NAME` can launch with unknown quota if that subscription was previously verified and has no known login or quota denial. Legacy failed Claude caches have their retry window shortened to 60 seconds without treating their ambiguous failures as evidence of a valid login. See [the provider contract](docs/provider-contract.md) for the failure and cache rules.
+The default daemon handles on-demand probes. Background Claude polling and
+single-writer refresh require a private `codatord.json` in the store and explicit
+configuration. `codator snapshot export` and `codator snapshot import FILE --hold 300`
+exchange usable quota observations between stores. See the
+[runbook](docs/cutover-runbook.md#optional-polling-and-snapshot-exchange) for how
+to designate a poller and exchange snapshots.
 
 ## Shared configuration
 
@@ -227,18 +235,37 @@ Do not disable the sandbox or the system-wide namespace restriction.
 
 ## Update and uninstall
 
-To update, run the install snippet again with a newer `CODATOR_VERSION`. To uninstall, delete `~/.local/bin/codator`, plus `cdx` and `cdl` if you installed them, and `~/.local/bin/codator-shims` if you installed the shims. Neither step removes profile data in `~/.local/share/codator/`; delete that directory yourself if you want it gone.
+To update, run the installer with a newer Rust release tag. If you have the
+Linux user service installed, run `systemctl --user restart codatord.service`
+so it uses the new binary.
+
+To uninstall, disable the socket and stop the service if installed, then remove
+the two user unit files and run `systemctl --user daemon-reload`. Remove
+`~/.local/bin/codator`, the Linux sibling `codatord`, and any optional
+shortcuts or shims you installed. This leaves the profile store in place.
 
 ## Building from source
 
-Building requires Go 1.26.8 or newer. The project has no third-party modules.
+Build with Rust 1.99.0 and your platform's native linker. On Linux, build and
+install the binaries as siblings:
 
 ~~~sh
-go build -trimpath -o codator .
-go test ./...
+cargo build --release --locked -p codator-cli -p codatord
+mkdir -p "$HOME/.local/bin"
+install -m 0755 target/release/codator "$HOME/.local/bin/codator.new"
+install -m 0755 target/release/codatord "$HOME/.local/bin/codatord.new"
+mv -f "$HOME/.local/bin/codatord.new" "$HOME/.local/bin/codatord"
+mv -f "$HOME/.local/bin/codator.new" "$HOME/.local/bin/codator"
 ~~~
 
-Maintainers: `scripts/release.sh` builds the four binaries, `cdx`, `cdl`, `install.sh`, `LICENSE`, and `SHA256SUMS`. [docs/RELEASING.md](docs/RELEASING.md) covers tagging, the draft release, and the signing workflow. Go 1.26 is the last Go series that supports macOS 12. Before 1.26 support ends, either raise the macOS minimum or move macOS 12 users to a supported Go branch.
+On macOS, build with `cargo build --release --locked -p codator-cli` and
+install only `codator`. Use `cargo test --locked --workspace` to run the Rust
+tests. For an existing Go installation, follow the
+[cutover runbook](docs/cutover-runbook.md) to switch selectors.
+
+Maintainers can build a platform's release assets with `scripts/release.sh TARGET`.
+See [Releasing Codator](docs/RELEASING.md) for all targets and the packaging and
+signing workflow.
 
 ## License
 

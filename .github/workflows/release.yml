@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       checksums_sha256:
-        description: SHA-256 of the locally generated SHA256SUMS manifest
-        required: true
+        description: Leave empty to build. Enter the SHA-256 of SHA256SUMS to sign the draft.
+        required: false
         type: string
 
 permissions: {}
@@ -15,7 +15,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build:
+    if: inputs.checksums_sha256 == ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package.yml
+
   sign:
+    if: inputs.checksums_sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

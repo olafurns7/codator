@@ -1,0 +1,86 @@
+name: Rust release package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - platform: darwin-amd64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - platform: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.99.0
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target "$RUST_TARGET"
+          rustup default 1.99.0
+      - name: Build and smoke-test release binaries
+        shell: sh
+        run: |
+          set -eu
+          scripts/release.sh "$RUST_TARGET"
+          "./dist/codator-v2-$PLATFORM" --help
+          case "$PLATFORM" in
+            linux-*)
+              status=0
+              "./dist/codatord-$PLATFORM" --invalid 2> daemon-error || status=$?
+              test "$status" -eq 1
+              grep -Fx 'codatord: invalid codatord invocation' daemon-error
+              ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codator-binaries-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  package:
+    name: Verify release package
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: codator-binaries-*
+          merge-multiple: true
+          path: dist
+      - name: Generate and verify SHA256SUMS
+        run: |
+          scripts/release.sh --manifest
+          (cd dist && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codator-release
+          path: dist/
+          if-no-files-found: error

@@ -5,9 +5,9 @@ binary is cut over. Until cutover the Go binary stays installed as the active se
 contract. Before cutover the Rust binary runs only against disposable stores and fixtures, or read-only on
 the live store (no probes that spawn native CLIs, no state writes). The two selectors share the native
 login directories, the account `.lock` and `<store>/codex-mcp-shared.json` (Go's format and version field,
-kept byte-compatible). Neither selector sees the other's usage state, so switching the active selector
-(cutover or rollback) deletes the other selector's state files and runs `status --refresh` before the
-first launch.
+kept byte-compatible). Each selector uses its own usage state. Preserve the Go selector files across
+cutover and rollback, and run `status --refresh` with the active selector before the first launch.
+Retire the Go selector files separately once rollback to Go is no longer needed.
 
 Codator has one user, so v2 is a clean break for Codator's own state and JSON output. It keeps every
 native login directory and every native argument exactly as they are today.
