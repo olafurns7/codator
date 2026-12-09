@@ -785,6 +785,8 @@ fn same_uid_live_config_owner_suppresses_prelaunch_rotation() {
     assert_eq!(http.posts(), 0);
 }
 
+// live_owner reads /proc, so only Linux can show a live owner.
+#[cfg(target_os = "linux")]
 #[test]
 fn read_only_native_probe_runs_beside_a_live_config_owner() {
     let fixture = Fixture::new();
