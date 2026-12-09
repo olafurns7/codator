@@ -67,12 +67,22 @@ impl Credentials {
         token(&self.oauth()["accessToken"])
     }
 
-    fn refresh(&self) -> Option<&str> {
+    pub(super) fn refresh(&self) -> Option<&str> {
         token(&self.oauth()["refreshToken"])
     }
 
     pub(super) fn has_live_access(&self, now: SystemTime) -> bool {
         self.access().is_some() && self.expires().is_some_and(|at| at > now)
+    }
+
+    /// A refresh token is stored and its recorded expiry, when there is one, has not passed.
+    pub(super) fn has_live_refresh(&self, now: SystemTime) -> bool {
+        self.refresh().is_some()
+            && self.oauth()["refreshTokenExpiresAt"]
+                .as_f64()
+                .filter(|millis| *millis >= 1.0)
+                .and_then(|millis| expiry(millis as u64))
+                .is_none_or(|at| at > now)
     }
 
     pub(super) fn access_fp(&self) -> Option<String> {
@@ -311,10 +321,9 @@ fn refresh_locks_held(locks: &(NativeLock, NativeLock)) -> bool {
     locks.0.held() && locks.1.held()
 }
 
-/// A same-effective-UID native `claude` CLI with this exact CLAUDE_CONFIG_DIR is treated as
-/// owning the login. Helpers that merely inherited the variable (shells, MCP servers, other
-/// tools) do not own it. /proc can hide or race exiting processes, so unreadable entries count
-/// as unowned. The native lock remains the writer interlock.
+/// A same-effective-UID process with this exact CLAUDE_CONFIG_DIR is treated as
+/// owning the login. /proc can hide or race exiting processes, so unreadable
+/// entries count as unowned. The native lock remains the writer interlock.
 pub(super) fn live_owner(native: &Path) -> bool {
     let Ok(processes) = fs::read_dir("/proc") else {
         return false;
@@ -329,10 +338,7 @@ pub(super) fn live_owner(native: &Path) -> bool {
         else {
             return false;
         };
-        if pid == ours
-            || !entry.metadata().is_ok_and(|meta| meta.uid() == uid)
-            || !native_cli(&entry.path())
-        {
+        if pid == ours || !entry.metadata().is_ok_and(|meta| meta.uid() == uid) {
             return false;
         }
         fs::read(entry.path().join("environ")).is_ok_and(|env| {
@@ -341,15 +347,6 @@ pub(super) fn live_owner(native: &Path) -> bool {
             })
         })
     })
-}
-
-/// The process runs the native Claude CLI: its command name (set from the executed file, or
-/// by the CLI itself) or its executable's file name is `claude`. A native install's
-/// executable is a versioned file, so the command name is the usual match.
-fn native_cli(process: &Path) -> bool {
-    fs::read(process.join("comm")).is_ok_and(|comm| comm.trim_ascii_end() == b"claude")
-        || fs::read_link(process.join("exe"))
-            .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "claude"))
 }
 
 pub(super) fn transition(file: &mut StateV2, status: AuthStatus, now: SystemTime) {

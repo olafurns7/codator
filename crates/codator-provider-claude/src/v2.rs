@@ -7,6 +7,7 @@ mod refresh;
 
 pub(crate) use direct::DirectState;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -202,8 +203,8 @@ pub fn observe_with_native(
     {
         return imported;
     }
-    let access = Access::of(disk.as_ref(), now);
-    let credentials_expired = access != Access::Live;
+    let sign_in = SignIn::of(disk.as_ref(), now);
+    let credentials_expired = sign_in != SignIn::Live;
     let can_use_native = native.is_some() && !policy.refresh_enabled;
     let before_expiry = probe.direct.access_until;
     probe.direct.sync_access(&file, disk.as_ref());
@@ -254,8 +255,8 @@ pub fn observe_with_native(
             }
         }
         let expired = credentials_expired && !(can_use_native && probe.direct.native_snapshot);
-        let access = if expired { access } else { Access::Live };
-        return direct_result(account, &file, &probe, now, model, access, policy);
+        let sign_in = if expired { sign_in } else { SignIn::Live };
+        return direct_result(account, &file, &probe, now, model, sign_in, None);
     }
 
     let mut previous = probe.clone();
@@ -281,6 +282,7 @@ pub fn observe_with_native(
         refresh_enabled: policy.refresh_enabled,
         now,
         started,
+        deferred: Cell::new(None),
     };
     let reading = observation.usage(&mut file, &mut probe, disk);
     let completed = now + started.elapsed();
@@ -305,8 +307,9 @@ pub fn observe_with_native(
                     .direct
                     .access_until
                     .is_none_or(|until| until.0 <= completed);
-            let access = if expired { access } else { Access::Live };
-            return direct_result(account, &file, &probe, completed, model, access, policy);
+            let sign_in = if expired { sign_in } else { SignIn::Live };
+            let deferred = observation.deferred.get();
+            return direct_result(account, &file, &probe, completed, model, sign_in, deferred);
         }
         Err(NativeProbeError::Failed(error)) => Err(error),
         Err(NativeProbeError::Cancelled) => return cancelled(model),
@@ -316,27 +319,28 @@ pub fn observe_with_native(
     )
 }
 
-/// The access token in the native credentials, as observation found it.
+/// The stored native sign-in when observation found the access token unusable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Access {
+enum SignIn {
     Live,
+    /// The access token expired but the refresh token is still valid: the next launch or
+    /// status check renews the access token.
+    Renewable,
+    /// No valid refresh token is left: only a new sign-in helps.
     Expired,
     Missing,
 }
 
-impl Access {
+impl SignIn {
     fn of(disk: Option<&Credentials>, now: SystemTime) -> Self {
         match disk {
             Some(disk) if disk.has_live_access(now) => Self::Live,
-            Some(disk) if disk.access().is_some() => Self::Expired,
+            Some(disk) if disk.has_live_refresh(now) => Self::Renewable,
+            Some(disk) if disk.access().is_some() || disk.refresh().is_some() => Self::Expired,
             _ => Self::Missing,
         }
     }
 }
-
-const TOKEN_EXPIRED: &str =
-    "Claude access token expired; the sign-in is kept and renews it when a session starts";
-const NOT_SIGNED_IN: &str = "Claude is not signed in on this account";
 
 fn direct_result(
     account: &Account,
@@ -344,50 +348,27 @@ fn direct_result(
     probe: &ProbeState,
     now: SystemTime,
     model: Option<ModelFamily>,
-    access: Access,
-    policy: &Policy,
+    sign_in: SignIn,
+    deferred: Option<&str>,
 ) -> ProbeOutcome {
     let mut outcome = result(account, file, probe, now, model, false);
-    let reason = match access {
-        Access::Live => return outcome,
-        // With refresh enabled Codator renews the token itself; keep its old wording and rules.
-        _ if policy.refresh_enabled => "Claude access token is unavailable or expired",
-        Access::Expired => TOKEN_EXPIRED,
-        Access::Missing => NOT_SIGNED_IN,
+    let reason = match sign_in {
+        SignIn::Live => return outcome,
+        SignIn::Renewable => {
+            let renews = "Claude sign-in is valid; the access token renews at the next launch or status check";
+            match deferred {
+                Some(cause) => format!("{renews}; usage check skipped: {cause}"),
+                None => renews.into(),
+            }
+        }
+        SignIn::Expired => format!(
+            "Claude sign-in expired; sign in again: codator login claude {}",
+            account.name
+        ),
+        SignIn::Missing => "Claude is not signed in on this account".into(),
     };
-    // Read-only stage: the native CLI renews an expired token when a session starts, so a
-    // previously verified subscription stays launchable explicitly (never automatically).
-    let explicit = !policy.refresh_enabled
-        && access == Access::Expired
-        && verified_before_expiry(file, probe, &outcome);
-    hide_unverified(&mut outcome, reason);
-    if explicit && outcome.quota.probe_failure != Some(ProbeFailureKind::Auth) {
-        outcome.quota.subscription = true;
-    }
+    hide_unverified(&mut outcome, &reason);
     outcome
-}
-
-/// The last observation verified the subscription, and nothing since denies the account: no
-/// auth denial or spent-generation guard, no unconfirmed identity, and no known exhaustion.
-fn verified_before_expiry(file: &StateV2, probe: &ProbeState, outcome: &ProbeOutcome) -> bool {
-    probe.subscription
-        && matches!(
-            probe.outcome,
-            Outcome::Usable | Outcome::Transport | Outcome::RateLimit
-        )
-        && !has_spent_guard(file)
-        && file
-            .auth
-            .as_ref()
-            .is_none_or(|auth| auth.status == AuthStatus::Ok)
-        && !probe.direct.identity_unconfirmed
-        && !probe.direct.verify_after_rotation
-        && !(outcome.quota.known && !outcome.quota.eligible)
-        && !outcome
-            .details
-            .windows
-            .iter()
-            .any(|window| window.exhausted)
 }
 
 /// Caller holds the account `.lock`. Proactive pre-launch refresh check (§6.1).
