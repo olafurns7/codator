@@ -21,6 +21,20 @@ pub fn kill_group(child: &Child) {
     let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
 }
 
+/// The result of [`run_bounded`]; only `Exited` carries the streams.
+#[derive(Debug)]
+pub enum Bounded {
+    Exited {
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+    Overflow,
+    SpawnFailed,
+    Cancelled,
+}
+
 #[derive(Debug)]
 pub enum WaitResult {
     Exited(ExitStatus),

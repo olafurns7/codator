@@ -19,6 +19,7 @@ pub fn new_report(model: Option<ModelFamily>) -> StatusReport {
         evaluated_model: model.map(ModelFamily::as_str),
         providers: Vec::new(),
         accounts: Vec::new(),
+        agy_check: None,
     }
 }
 

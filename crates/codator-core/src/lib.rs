@@ -5,6 +5,7 @@
 //! `store`, `lock`, `env`, `native` and `exec` belong to the core/CLI worker.
 
 pub mod account;
+pub mod agy;
 pub mod cancel;
 pub mod failure;
 pub mod quota;
