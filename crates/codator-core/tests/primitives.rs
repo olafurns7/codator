@@ -553,6 +553,20 @@ fn bounded_run_limits_stdout_and_drains_a_stderr_flood_first() {
     assert!(!format!("{result:?}").contains("MARK"));
 }
 
+/// Whether `program` was opened since the last call; `None` where inotify does not exist.
+#[cfg(target_os = "linux")]
+fn exec_watch(program: &Path) -> impl Fn() -> Option<bool> {
+    use rustix::fs::inotify;
+    let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+    inotify::add_watch(&watch, program, inotify::WatchFlags::OPEN).unwrap();
+    move || Some(matches!(rustix::io::read(&watch, &mut [0; 1024]), Ok(n) if n > 0))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exec_watch(_: &Path) -> impl Fn() -> Option<bool> {
+    || None
+}
+
 #[test]
 fn bounded_run_kills_the_group_at_the_deadline_and_on_cancel() {
     let temp = tempdir();
@@ -576,19 +590,16 @@ fn bounded_run_kills_the_group_at_the_deadline_and_on_cancel() {
     assert!(matches!(result, Bounded::Cancelled), "{result:?}");
     assert!(took < Duration::from_millis(1200) && ended(&temp.path().join("pid")));
     // Already cancelled: the command is never executed. An exec opens the file, which the watch
-    // sees; the second run is the positive control.
-    use rustix::fs::inotify;
+    // sees (Linux only); the second run is the positive control.
     let program = temp.path().join("program");
     fs::write(&program, "#!/bin/sh\n").unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-    let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
-    inotify::add_watch(&watch, &program, inotify::WatchFlags::OPEN).unwrap();
-    let opened = || matches!(rustix::io::read(&watch, &mut [0; 1024]), Ok(n) if n > 0);
+    let opened = exec_watch(&program);
     let run = |cancel: &Cancel| {
         let command = std::process::Command::new(&program);
         run_bounded(command, Duration::from_secs(5), cancel)
     };
-    assert!(matches!(run(&cancel), Bounded::Cancelled) && !opened());
+    assert!(matches!(run(&cancel), Bounded::Cancelled) && !opened().unwrap_or(false));
     // A parallel test's fork can briefly hold the new file open for writing (ETXTBSY).
     let fresh = Cancel::new();
     let mut exited = false;
@@ -599,7 +610,10 @@ fn bounded_run_kills_the_group_at_the_deadline_and_on_cancel() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(exited && opened(), "the positive control did not run");
+    assert!(
+        exited && opened().unwrap_or(true),
+        "the positive control did not run"
+    );
     let missing = run_bounded(
         std::process::Command::new(temp.path().join("absent")),
         Duration::from_secs(1),
