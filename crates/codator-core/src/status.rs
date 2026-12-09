@@ -42,7 +42,7 @@ pub struct StatusProvider {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusAccount {
     #[serde(deserialize_with = "de_provider")]
     pub provider: Label,
