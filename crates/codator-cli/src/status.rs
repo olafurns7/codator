@@ -6,13 +6,14 @@ use crate::signals::check_cancel;
 use crate::table::render_panel;
 use codator_cli::status_report::{build_row, empty_row, gather_accounts, new_report, timestamp};
 use codator_core::account::Provider;
+use codator_core::agy;
 use codator_core::cancel::Cancel;
 use codator_core::process::find_native;
 use codator_core::quota::ModelFamily;
 use codator_core::state::StateIo;
 use codator_core::status::{STATUS_SCHEMA_VERSION, StatusAccount, StatusReport};
 use codator_core::store::{AccountEntry, LockError, Store};
-use codator_ipc::{REQUEST_TIMEOUT, Reply, Request};
+use codator_ipc::{AgyRead, REQUEST_TIMEOUT, Reply, Request};
 use codator_provider_claude as claude;
 use std::cell::OnceCell;
 use std::io::Write;
@@ -60,7 +61,10 @@ pub fn run(
     color: bool,
     cancel: &Cancel,
 ) -> Result<(), String> {
-    if let Ok((_, client)) = daemon::connect(store, true, cancel) {
+    if options.agy {
+        return agy_status(store, options, out, color, cancel);
+    }
+    if let Ok((address, client)) = daemon::connect(store, true, cancel) {
         let codex = daemon::find(Provider::Codex);
         let claude = daemon::find(Provider::Claude);
         let models = if options.provider != Some(Provider::Codex) && options.model.is_none() {
@@ -113,10 +117,68 @@ pub fn run(
                         .map_err(|err| err.to_string())?;
                 }
             }
+            // The plain table adds the saved agy panel where agy is designated; never a read.
+            if options.provider.is_none()
+                && let Ok(client) = daemon::reconnect(&address, cancel)
+                && let Some(report) = agy_report(client, AgyRead::Cached)
+                && report
+                    .providers
+                    .iter()
+                    .all(|provider| provider.status == "ok")
+            {
+                render_report(out, &report, color)?;
+            }
             return Ok(());
         }
     }
     run_daemonless(store, options, out, color, cancel)
+}
+
+/// `status agy`: only codatord answers it; no native lookup, account work or spawn.
+fn agy_status(
+    store: &Store,
+    options: &StatusOptions,
+    out: &mut dyn Write,
+    color: bool,
+    cancel: &Cancel,
+) -> Result<(), String> {
+    let read = match (options.watch, options.refresh) {
+        (true, _) => AgyRead::Cached,
+        (_, true) => AgyRead::Refresh,
+        _ => AgyRead::Read,
+    };
+    let report = daemon::connect(store, false, cancel)
+        .ok()
+        .and_then(|(_, client)| agy_report(client, read))
+        .unwrap_or_else(|| {
+            let mut report = new_report(None);
+            let unavailable = agy::provider("unavailable", Some("codatord unavailable"));
+            report.providers.push(unavailable);
+            report
+        });
+    check_cancel(cancel)?;
+    if options.json {
+        write_json(out, &report)
+    } else {
+        render_report(out, &report, color)
+    }
+}
+
+fn agy_report(client: codator_ipc::Client, read: AgyRead) -> Option<StatusReport> {
+    match client.request(&Request::AgyStatus { read }, REQUEST_TIMEOUT) {
+        Ok(Reply::Status { report, .. }) if report.schema_version == STATUS_SCHEMA_VERSION => {
+            Some(report)
+        }
+        _ => None,
+    }
+}
+
+fn render_report(out: &mut dyn Write, report: &StatusReport, color: bool) -> Result<(), String> {
+    for provider in &report.providers {
+        render_panel(out, provider, &report.accounts, color, SystemTime::now())
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 fn write_json(out: &mut dyn Write, report: &StatusReport) -> Result<(), String> {

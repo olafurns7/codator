@@ -12,7 +12,8 @@ pub const USAGE: &str = "Usage:
   codator mcp share
   codator doctor [codex|claude]
   codator status [--json] [--refresh] [--model MODEL] [codex|claude]
-  codator status --watch [codex|claude]
+  codator status [--json] [--refresh] agy
+  codator status --watch [codex|claude|agy]
   codator daemon status|stop
   codator snapshot export | import FILE [--hold SECONDS]
   codator codex [--account NAME] [native arguments]
@@ -64,6 +65,8 @@ pub enum Invocation {
 #[derive(Default)]
 pub struct StatusOptions {
     pub provider: Option<Provider>,
+    /// The read-only agy panel from codatord (COD-12).
+    pub agy: bool,
     pub json: bool,
     pub refresh: bool,
     pub model: Option<ModelFamily>,
@@ -166,13 +169,17 @@ fn parse_status(args: &[OsString]) -> Result<StatusOptions, String> {
             Some(name) if options.provider.is_none() && Provider::parse(name).is_some() => {
                 options.provider = Provider::parse(name);
             }
+            Some("agy") if options.provider.is_none() && !options.agy => options.agy = true,
             _ => {
                 return Err(
-                    "status accepts only --json, --refresh, --model MODEL, --watch, codex or claude"
+                    "status accepts only --json, --refresh, --model MODEL, --watch, codex, claude or agy"
                         .into(),
                 );
             }
         }
+    }
+    if options.agy && (options.provider.is_some() || options.model.is_some()) {
+        return Err("agy cannot be combined with --model or another provider".into());
     }
     if options.watch && (options.json || options.refresh || options.model.is_some()) {
         return Err("--watch cannot be combined with --json, --refresh or --model".into());

@@ -2,10 +2,11 @@
 
 use codator_core::account::{Account, Provider};
 use codator_core::cancel::Cancel;
+use codator_core::status::StatusReport;
 use codator_core::store::{LockError, Store};
 use codator_ipc::{
-    Activation, Address, CONNECT_TIMEOUT, Client, DaemonStatus, Hello, Natives, REQUEST_TIMEOUT,
-    Reply, Request, STORE_MISMATCH, Wire,
+    Activation, Address, AgyRead, CONNECT_TIMEOUT, Client, DaemonStatus, Hello, Natives,
+    REQUEST_TIMEOUT, Reply, Request, STORE_MISMATCH, Wire,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -935,3 +936,705 @@ fn bench_refresh_wait() {
 #[cfg(all(feature = "test-endpoints", debug_assertions))]
 #[path = "support/http_gate.rs"]
 mod http_gate;
+
+const AGY_GOOD: &str = r#"{"status":"SUCCESS","conversation_id":"","num_turns":0,
+"usage":{"total_tokens":0},"response":"MARK-d1","command":{"name":"MARK-d1","data":{"groups":[
+{"name":"Gemini MARK-d1","buckets":[{"id":"MARK-d1","name":"Weekly MARK-d1",
+"remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00Z","window":"MARK-d1"}]}]}}}"#;
+
+impl Fixture {
+    /// A fake agy that logs `$HOME` and its environment, then prints `agy-reply`.
+    fn designate(&self, mode: &str) {
+        let agy = self.path("agy");
+        if !agy.exists() {
+            let script = format!(
+                r#"#!/bin/sh
+printf '%s %s\n' "$HOME" "$(/usr/bin/env | /usr/bin/tr '\n' ' ')" >> '{root}/agy-log'
+printf '%s %s %s\n' "$(/bin/pwd)" "$(/usr/bin/stat -c %a .)" "$(/bin/ls -A | /usr/bin/wc -l)" >> '{root}/agy-cwd'
+: > leftover
+if [ -f '{root}/agy-break-save' ]; then /bin/rm -f '{state}'; /bin/mkdir '{state}'; fi
+if [ -f '{root}/agy-slow' ]; then /bin/sleep 10; fi
+if [ -f '{root}/agy-stderr' ]; then /bin/cat '{root}/agy-stderr' >&2; fi
+/bin/cat '{root}/agy-reply'
+exit "$(/bin/cat '{root}/agy-code' 2>/dev/null || echo 0)"
+"#,
+                root = self.root.path().display(),
+                state = self.store.root().join("codatord-agy-state.json").display()
+            );
+            write_executable(&agy, &script);
+            fs::write(self.path("agy-reply"), AGY_GOOD).unwrap();
+            fs::create_dir(self.path("agy-home")).unwrap();
+        }
+        let home = self.path("agy-home");
+        self.designation(Some(json!({"mode": mode, "agy": agy, "home": home})));
+    }
+
+    fn designation(&self, value: Option<Value>) {
+        let file = self.store.root().join("codatord-agy.json");
+        let _ = fs::remove_file(&file);
+        if let Some(value) = value {
+            write_private(&file, &value);
+        }
+    }
+
+    fn agy(&self, read: AgyRead) -> Option<StatusReport> {
+        match self.call(&Request::AgyStatus { read }) {
+            Ok(Reply::Status { report, .. }) => Some(report),
+            _ => None,
+        }
+    }
+
+    fn agy_reads(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.path("agy-log")).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+
+    /// Start with daemon stderr appended to `daemon.err` and one agy second as 5 ms: `poll`
+    /// reads every 1.5 s and fences refreshes for 0.3 s.
+    fn start_logged(&self) -> Running {
+        self.start_scaled("5")
+    }
+
+    /// As `start_logged`, with one agy second as `ms` milliseconds.
+    fn start_scaled(&self, ms: &str) -> Running {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path("daemon.err"))
+            .unwrap();
+        let mut command = self.command(DAEMON);
+        command.env("CODATOR_TEST_AGY_SECOND_MS", ms).stderr(log);
+        let daemon = Running(command.spawn().unwrap());
+        assert_eq!(self.wait_ready().pid, daemon.0.id());
+        daemon
+    }
+
+    fn stop(&self, mut daemon: Running) {
+        assert!(matches!(self.call(&Request::Stop), Ok(Reply::Ok)));
+        daemon.wait();
+    }
+
+    fn wait_agy_reads(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.agy_reads().len() < count {
+            assert!(Instant::now() < deadline, "agy read {count} never happened");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The fake logs before it replies: wait until a usable reading is saved.
+    fn wait_agy_reading(&self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.agy(AgyRead::Cached).unwrap().accounts[0].account != "gemini" {
+            assert!(Instant::now() < deadline, "no completed agy reading");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn agy_state(&self) -> String {
+        fs::read_to_string(self.store.root().join("codatord-agy-state.json")).unwrap()
+    }
+}
+
+#[test]
+fn agy_daemon_once_spends_its_one_read_only_on_an_explicit_read() {
+    let fixture = Fixture::new();
+    fixture.designate("once");
+    let daemon = fixture.start_logged();
+    for read in [
+        AgyRead::Cached,
+        AgyRead::Cached,
+        AgyRead::Cached,
+        AgyRead::Refresh,
+    ] {
+        let report = fixture.agy(read).unwrap();
+        assert_eq!(report.accounts[0].reason.as_deref(), Some("no reading yet"));
+    }
+    assert!(fixture.agy_reads().is_empty());
+    let first = fixture.agy(AgyRead::Read).unwrap();
+    let row = &first.accounts[0];
+    assert_eq!((row.account.as_str(), row.state), ("gemini", "available"));
+    let home = format!("{} ", fixture.path("agy-home").display());
+    assert!(fixture.agy_reads()[0].starts_with(&home));
+    fixture.agy(AgyRead::Refresh).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| fixture.agy(AgyRead::Read).unwrap());
+        }
+    });
+    assert_eq!(fixture.agy_reads().len(), 1);
+    fixture.stop(daemon);
+    let daemon = fixture.start_logged();
+    let again = fixture.agy(AgyRead::Read).unwrap();
+    assert_eq!(
+        (fixture.agy_reads().len(), &again.agy_check),
+        (1, &first.agy_check)
+    );
+    assert_eq!(again.agy_check.unwrap().poll_evidence, "eligible");
+    fixture.stop(daemon);
+    let journal = fs::read_to_string(fixture.path("daemon.err")).unwrap();
+    assert_eq!(
+        journal.matches("codatord: agy read {").count(),
+        1,
+        "{journal}"
+    );
+    for text in [fixture.agy_state(), journal] {
+        assert!(!text.contains("MARK") && !text.contains("Gemini"), "{text}");
+    }
+    let state = fixture.store.root().join("codatord-agy-state.json");
+    assert_eq!(
+        state.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn agy_daemon_stop_cancels_a_read_and_the_attempt_stays_spent() {
+    let fixture = Fixture::new();
+    fixture.designate("once");
+    fs::write(fixture.path("agy-slow"), "").unwrap();
+    let daemon = fixture.start();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| fixture.agy(AgyRead::Read));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fixture.agy_reads().is_empty() {
+            assert!(Instant::now() < deadline, "agy never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fixture.stop(daemon);
+        assert!(reader.join().unwrap().is_none(), "a cancelled read replied");
+    });
+    let state: Value = serde_json::from_str(&fixture.agy_state()).unwrap();
+    assert_eq!(state["agy_check"]["exit"], "cancelled");
+    assert!(state["once_attempted_at"].is_string());
+    fs::remove_file(fixture.path("agy-slow")).unwrap();
+    let daemon = fixture.start();
+    let report = fixture.agy(AgyRead::Read).unwrap();
+    assert_eq!(
+        report.accounts[0].reason.as_deref(),
+        Some("single read used")
+    );
+    assert_eq!(fixture.agy_reads().len(), 1);
+    fixture.stop(daemon);
+    fixture.designate("poll");
+    let _daemon = fixture.start_logged();
+    fixture.wait_agy_reads(2);
+}
+
+#[test]
+fn agy_daemon_poll_reads_once_per_due_time_and_holds_on_verify() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let daemon = fixture.start_logged();
+    let reads = || fixture.agy_reads().len();
+    fixture.wait_agy_reads(1);
+    let report = fixture.agy(AgyRead::Read).unwrap();
+    assert_eq!((report.accounts[0].state, reads()), ("available", 1));
+    fixture.wait_agy_reads(2);
+    fs::write(fixture.path("agy-code"), "1").unwrap();
+    let failed = fixture.agy(AgyRead::Refresh).unwrap();
+    let refreshed = Instant::now();
+    let reason = failed.accounts[0].reason.clone().unwrap();
+    assert!(
+        reason.starts_with("stale since") && reads() == 3,
+        "{reason}"
+    );
+    fixture.agy(AgyRead::Refresh).unwrap();
+    fixture.agy(AgyRead::Read).unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(reads(), 3, "a fenced refresh or an early read ran agy");
+    fixture.wait_agy_reads(4);
+    assert!(refreshed.elapsed() >= Duration::from_millis(1450));
+    fs::write(fixture.path("agy-stderr"), "Verify your account").unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    let held = fixture.agy(AgyRead::Refresh).unwrap();
+    let reason = held.accounts[0].reason.clone().unwrap();
+    assert!(
+        reason.starts_with("agy asks to verify") && reads() == 5,
+        "{reason}"
+    );
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(reads(), 5, "verify did not hold reads");
+    fs::remove_file(fixture.path("agy-stderr")).unwrap();
+    fs::remove_file(fixture.path("agy-code")).unwrap();
+    let report = fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!((report.accounts[0].state, reads()), ("available", 6));
+    fixture.stop(daemon);
+}
+
+#[test]
+fn agy_daemon_never_reads_when_off_missing_or_invalid() {
+    let fixture = Fixture::new();
+    fixture.enroll(Provider::Codex);
+    fixture.designate("off");
+    let (agy, home) = (fixture.path("agy"), fixture.path("agy-home"));
+    for designation in [
+        None,
+        Some(json!({"mode": "off", "agy": agy, "home": home})),
+        Some(json!({"mode": "once", "agy": "agy", "home": home})),
+        Some(json!({"mode": "once", "agy": agy, "home": home, "extra": 1})),
+        Some(json!({"mode": "always", "agy": agy, "home": home})),
+    ] {
+        fixture.designation(designation);
+        let daemon = fixture.start();
+        let report = fixture.agy(AgyRead::Read).unwrap();
+        assert_eq!(report.providers[0].status, "unavailable");
+        assert!(report.accounts.is_empty() && report.agy_check.is_none());
+        let codex = fixture.status(Provider::Codex, false);
+        assert_eq!(codex.providers.len(), 1);
+        assert_eq!(codex.providers[0].provider, "codex");
+        let wire = serde_json::to_string(&codex).unwrap();
+        assert!(!wire.contains("agy"), "{wire}");
+        fixture.stop(daemon);
+    }
+    assert!(fixture.agy_reads().is_empty());
+}
+
+#[test]
+fn agy_daemon_status_reply_still_decodes_with_the_old_types() {
+    #[derive(serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[derive(Default)]
+    struct OldConfig {
+        poll: bool,
+        claude_refresh: Vec<String>,
+    }
+    /// The `DaemonStatus` shape of 182bf65, with its nested types.
+    #[derive(serde::Deserialize)]
+    struct OldStatus {
+        pid: u32,
+        started_at: String,
+        store_root: PathBuf,
+        socket_path: PathBuf,
+        activation: OldActivation,
+        config: OldConfig,
+        tracked_accounts: Vec<OldTracked>,
+    }
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    #[serde(rename_all = "snake_case")]
+    enum OldActivation {
+        Spawned,
+        SocketActivated,
+    }
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    struct OldTracked {
+        provider: OldProvider,
+        account: String,
+    }
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    #[serde(rename_all = "lowercase")]
+    enum OldProvider {
+        Codex,
+        Claude,
+    }
+    let fixture = Fixture::new();
+    fixture.enroll(Provider::Codex);
+    fixture.designate("once");
+    let daemon = fixture.start();
+    let reply = serde_json::to_value(fixture.call(&Request::DaemonStatus).unwrap()).unwrap();
+    let old: OldStatus = serde_json::from_value(reply["daemon_status"].clone()).unwrap();
+    assert_eq!(old.pid, daemon.0.id());
+    assert!(!old.config.poll && old.config.claude_refresh.is_empty());
+    assert!(codator_core::agy::parse_time(&old.started_at).is_some());
+    assert_eq!(old.store_root, fixture.store.root());
+    assert_eq!(old.socket_path, fixture.address.socket);
+    assert_eq!(old.activation, OldActivation::Spawned);
+    let codex = OldTracked {
+        provider: OldProvider::Codex,
+        account: "work".into(),
+    };
+    assert_eq!(old.tracked_accounts, [codex]);
+}
+
+#[test]
+fn agy_daemon_poll_restart_keeps_the_due_time_fence_and_hold() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let reads = || fixture.agy_reads().len();
+    // One agy second as 50 ms: reads every 15 s, refreshes fenced for 3 s.
+    let daemon = fixture.start_scaled("50");
+    fixture.wait_agy_reading();
+    fixture.stop(daemon);
+    let daemon = fixture.start_scaled("50");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(reads(), 1, "a restart read before the due time");
+    fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!(reads(), 2);
+    fixture.stop(daemon);
+    let daemon = fixture.start_scaled("50");
+    fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!(reads(), 2, "a restart cleared the refresh fence");
+    fixture.stop(daemon);
+    // A verification hold survives a restart past the due time; a refresh may lift it.
+    fs::write(fixture.path("agy-code"), "1").unwrap();
+    fs::write(fixture.path("agy-stderr"), "Verify your account").unwrap();
+    let daemon = fixture.start_logged();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fixture.agy_state().contains("agy asks to verify") {
+        assert!(Instant::now() < deadline, "no verify reading");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fixture.stop(daemon);
+    let daemon = fixture.start_logged();
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(reads(), 3, "a restart lifted the verification hold");
+    fs::remove_file(fixture.path("agy-code")).unwrap();
+    fs::remove_file(fixture.path("agy-stderr")).unwrap();
+    let report = fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!((report.accounts[0].state, reads()), ("available", 4));
+    fixture.stop(daemon);
+}
+
+#[test]
+fn agy_daemon_poll_refresh_cut_short_keeps_its_fence_or_is_retried() {
+    for stop in [false, true] {
+        let fixture = Fixture::new();
+        fixture.designate("poll");
+        // One agy second as 50 ms: reads every 15 s, refreshes fenced for 3 s.
+        let daemon = fixture.start_scaled("50");
+        fixture.wait_agy_reading();
+        fs::write(fixture.path("agy-slow"), "").unwrap();
+        std::thread::scope(|scope| {
+            let refresh = scope.spawn(|| fixture.agy(AgyRead::Refresh));
+            fixture.wait_agy_reads(2);
+            if stop {
+                fixture.stop(daemon);
+            } else {
+                drop(daemon); // SIGKILL while agy runs
+            }
+            assert!(refresh.join().unwrap().is_none());
+        });
+        fs::remove_file(fixture.path("agy-slow")).unwrap();
+        let daemon = fixture.start_scaled("50");
+        if stop {
+            // A poll read cancelled by a stop is retried at the next start.
+            fixture.wait_agy_reads(3);
+        } else {
+            fixture.agy(AgyRead::Refresh).unwrap();
+            assert_eq!(
+                fixture.agy_reads().len(),
+                2,
+                "a refresh ran inside the fence"
+            );
+        }
+        fixture.stop(daemon);
+    }
+}
+
+#[test]
+fn agy_daemon_once_after_poll_still_has_its_one_read() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let daemon = fixture.start_scaled("50");
+    fixture.wait_agy_reading();
+    fixture.stop(daemon);
+    fixture.designate("once");
+    let daemon = fixture.start();
+    fixture.agy(AgyRead::Read).unwrap();
+    assert_eq!(
+        fixture.agy_reads().len(),
+        2,
+        "a poll record spent the once read"
+    );
+    fixture.stop(daemon);
+}
+
+#[test]
+fn agy_daemon_once_counts_an_incomplete_or_unsaved_state_as_spent() {
+    for broken in ["incomplete", "unsaved"] {
+        let fixture = Fixture::new();
+        fixture.designate("once");
+        let state = fixture.store.root().join("codatord-agy-state.json");
+        if broken == "unsaved" {
+            fs::write(fixture.path("agy-break-save"), "").unwrap();
+        }
+        let daemon = fixture.start();
+        let first = fixture.agy(AgyRead::Read).unwrap();
+        let error = first.providers[0].error.as_deref();
+        let expected = (broken == "unsaved").then_some("agy reading not saved");
+        assert_eq!(
+            (error, first.accounts[0].account.as_str()),
+            (expected, "gemini")
+        );
+        assert_eq!(first.agy_check.unwrap().exit, "zero");
+        fixture.stop(daemon);
+        if broken == "incomplete" {
+            fs::remove_file(&state).unwrap();
+            write_private(&state, &json!({}));
+        }
+        let daemon = fixture.start();
+        let report = fixture.agy(AgyRead::Read).unwrap();
+        let reason = report.accounts[0].reason.as_deref();
+        assert_eq!(
+            (reason, fixture.agy_reads().len()),
+            (Some("single read used"), 1)
+        );
+        fixture.stop(daemon);
+    }
+}
+
+#[test]
+fn agy_daemon_reads_in_a_new_private_directory_or_not_at_all() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let daemon = fixture.start_logged();
+    // The fake logs its directory after the invocation: wait for both directory records.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fs::read_to_string(fixture.path("agy-cwd")).map_or(0, |cwd| cwd.lines().count()) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "two directory records never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let base = |daemon: &Running| {
+        let work = fixture.address.socket.with_extension("agy");
+        format!("{}-{}-", work.display(), daemon.0.id())
+    };
+    let poller = base(&daemon);
+    fixture.stop(daemon);
+    let cwd = fs::read_to_string(fixture.path("agy-cwd")).unwrap();
+    for (n, line) in cwd.lines().enumerate() {
+        assert_eq!(line, format!("{poller}{n} 700 0"));
+        assert!(!Path::new(&format!("{poller}{n}")).exists());
+    }
+    fs::remove_file(fixture.store.root().join("codatord-agy-state.json")).unwrap();
+    fixture.designate("once");
+    let daemon = fixture.start();
+    let taken = format!("{}0", base(&daemon));
+    fs::create_dir(&taken).unwrap();
+    let report = fixture.agy(AgyRead::Read).unwrap();
+    let reason = report.accounts[0].reason.as_deref();
+    assert_eq!(
+        (reason, fixture.agy_reads().len()),
+        (Some("agy read failed"), cwd.lines().count())
+    );
+    assert!(Path::new(&taken).is_dir());
+    fixture.stop(daemon);
+}
+
+impl Fixture {
+    /// Synthetic 0600 files at agy's token and state paths, watched for any open.
+    fn agy_sentinels(&self) -> (OwnedFd, PathBuf) {
+        use rustix::fs::inotify;
+        let dir = self.path("home/.gemini/antigravity-cli");
+        fs::create_dir_all(&dir).unwrap();
+        let watch =
+            inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).unwrap();
+        for name in ["antigravity-oauth-token", "jetski_state.pbtxt"] {
+            write_private(&dir.join(name), &json!("synthetic sentinel"));
+            inotify::add_watch(&watch, dir.join(name), inotify::WatchFlags::OPEN).unwrap();
+        }
+        (watch, dir.join("antigravity-oauth-token"))
+    }
+
+    fn cli_json(&self, cli: &Path, args: &[&str], home: &str) -> Value {
+        let output = self
+            .cli(cli)
+            .env("HOME", self.path(home))
+            .args(args)
+            .output();
+        let output = output.unwrap();
+        assert_code(&output, 0);
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+fn opened(watch: &OwnedFd) -> bool {
+    matches!(rustix::io::read(watch, &mut [0; 4096]), Ok(read) if read > 0)
+}
+
+fn assert_sentinels_unopened(watch: &OwnedFd, sentinel: &Path) {
+    assert!(!opened(watch), "an agy token or state file was opened");
+    drop(fs::File::open(sentinel).unwrap());
+    assert!(opened(watch), "the sentinel watch saw no positive control");
+}
+
+#[test]
+fn agy_cli_callers_share_one_read_made_with_the_designated_home() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    fixture.designate("once");
+    let _daemon = fixture.start();
+    for home in ["home-a", "home-b"] {
+        fs::create_dir(fixture.path(home)).unwrap();
+    }
+    let args = ["status", "--json", "agy"];
+    let mut command = fixture.cli(&cli);
+    command.env("HOME", fixture.path("home-b"));
+    let output = command
+        .env("HTTPS_PROXY", "http://u:MARK-p@h")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reads = fixture.agy_reads();
+    assert_eq!(reads.len(), 1);
+    let home = format!("{} ", fixture.path("agy-home").display());
+    assert!(reads[0].starts_with(&home), "{}", reads[0]);
+    assert!(!reads[0].contains("MARK-p") && !reads[0].contains("home-b"));
+    assert_eq!(first["accounts"][0]["account"], "gemini");
+    assert_eq!(first["agy_check"]["exit"], "zero");
+    let second = fixture.cli_json(&cli, &args, "home-a");
+    assert_eq!(
+        (second["accounts"].clone(), fixture.agy_reads().len()),
+        (first["accounts"].clone(), 1)
+    );
+}
+
+#[test]
+fn agy_cli_plain_table_and_watch_never_read() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    fixture.designate("once");
+    let _daemon = fixture.start();
+    let output = fixture.cli(&cli).arg("status").output().unwrap();
+    assert_code(&output, 0);
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table.contains("╭─ agy") && table.contains("no reading yet"),
+        "{table}"
+    );
+    let plain = fixture.cli_json(&cli, &["status", "--json"], "home");
+    assert!(!plain.to_string().contains("agy"), "{plain}");
+    for args in [["status", "--watch", "agy"], ["status", "agy", "--watch"]] {
+        let mut watch = fixture
+            .cli(&cli)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        watch.kill().unwrap();
+        let frame = String::from_utf8(watch.wait_with_output().unwrap().stdout).unwrap();
+        assert!(frame.contains("no reading yet"), "{frame}");
+    }
+    assert!(fixture.agy_reads().is_empty());
+    for args in [
+        &["status", "--model", "sonnet", "agy"][..],
+        &["agy"],
+        &["status", "agy", "codex"],
+    ] {
+        assert_code(&fixture.cli(&cli).args(args).output().unwrap(), 2);
+    }
+}
+
+#[test]
+fn agy_cli_without_a_daemon_prints_unavailable_and_starts_none() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let copy = fixture.path("bin/codator");
+    fs::copy(&cli, &copy).unwrap();
+    let spawned = fixture.path("spawned");
+    let fake = format!("#!/bin/sh\n: > '{}'\n", spawned.display());
+    write_executable(&fixture.path("bin/codatord"), &fake);
+    fixture.designate("once");
+    let (watch, sentinel) = fixture.agy_sentinels();
+    let started = Instant::now();
+    let output = fixture.cli(&copy).args(["status", "agy"]).output().unwrap();
+    assert_code(&output, 0);
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table.contains("│ unavailable (codatord unavailable) │"),
+        "{table}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!spawned.exists() && !fixture.address.socket.exists());
+    assert_sentinels_unopened(&watch, &sentinel);
+}
+
+#[test]
+fn agy_cli_with_an_old_daemon_prints_agy_only_unavailable() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let (watch, sentinel) = fixture.agy_sentinels();
+    let listener = UnixListener::bind(&fixture.address.socket).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            let cancel = Cancel::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut wire = Wire::new(stream, deadline, &cancel).unwrap();
+            let hello: Hello = wire.receive().unwrap();
+            wire.send(&hello).unwrap();
+            // A codatord without AgyStatus cannot decode the request and drops the connection.
+            let _ = wire.receive::<Value>();
+        });
+        let started = Instant::now();
+        let report = fixture.cli_json(&cli, &["status", "--json", "agy"], "home");
+        let unavailable = json!([{"provider": "agy", "status": "unavailable",
+            "error": "codatord unavailable"}]);
+        assert_eq!(
+            (&report["providers"], &report["accounts"]),
+            (&unavailable, &json!([]))
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    });
+    assert_sentinels_unopened(&watch, &sentinel);
+}
+
+/// Plain `status` stdout with run-dependent timestamps masked.
+fn plain_status(fixture: &Fixture, cli: &Path, json: bool) -> String {
+    let mut command = fixture.cli(cli);
+    command.env("CODATOR_NO_SPAWN", "1").arg("status");
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert_code(&output, 0);
+    let mut text = String::from_utf8(output.stdout).unwrap();
+    // Mask only the timestamp values; every other byte is compared as printed.
+    for key in [r#""generated_at": ""#, r#""observed_at": ""#] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(key) {
+            let start = from + at + key.len();
+            let end = start + text[start..].find('"').unwrap();
+            text.replace_range(start..end, "<masked>");
+            from = start;
+        }
+    }
+    text
+}
+
+#[test]
+fn agy_cli_plain_output_matches_the_182bf65_baseline() {
+    let fixture = Fixture::new();
+    // Without a reset time the Codex table has no age that changes between runs.
+    let codex = CODEX.replace(r#","resetsAt":4070908800"#, "");
+    write_executable(&fixture.path("bin/codex"), &codex);
+    fixture
+        .store
+        .ensure_account(Provider::Codex, "work")
+        .unwrap();
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plain-status-golden");
+    let (json, txt) = (golden.with_extension("json"), golden.with_extension("txt"));
+    if let Some(base) = std::env::var_os("CODATOR_GOLDEN_CLI") {
+        // Regenerate from a build of 182bf65; without a daemon it prints what its daemon prints.
+        fs::write(&json, plain_status(&fixture, Path::new(&base), true)).unwrap();
+        fs::write(&txt, plain_status(&fixture, Path::new(&base), false)).unwrap();
+        return;
+    }
+    let cli = cli_binary();
+    let (json, txt) = (
+        fs::read_to_string(json).unwrap(),
+        fs::read_to_string(txt).unwrap(),
+    );
+    let daemon = fixture.start();
+    assert_eq!(plain_status(&fixture, &cli, true), json);
+    assert_eq!(plain_status(&fixture, &cli, false), txt);
+    fixture.stop(daemon);
+    fixture.designate("poll");
+    let _daemon = fixture.start_logged();
+    fixture.wait_agy_reading();
+    assert_eq!(plain_status(&fixture, &cli, true), json);
+    let table = plain_status(&fixture, &cli, false);
+    let panel = table
+        .strip_prefix(&txt)
+        .unwrap_or_else(|| panic!("{table}"));
+    assert!(panel.starts_with("╭─ agy · observed") && panel.matches("╭─").count() == 1);
+    assert!(
+        panel.contains("● gemini") && panel.trim_end().ends_with('╯'),
+        "{panel}"
+    );
+}

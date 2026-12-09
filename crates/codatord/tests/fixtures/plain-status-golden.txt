@@ -1,0 +1,7 @@
+╭─ codex · observed <1m ago ───────────────────╮
+│ ACCOUNT  EMAIL               5H              │
+│ ● work   codex@example.test  █████▍░░░░  54% │
+╰──────────────────────────────────────────────╯
+╭─ claude ─────────────╮
+│ no accounts enrolled │
+╰──────────────────────╯

@@ -45,7 +45,8 @@ codator mcp login SERVER [--account NAME] [--timeout 30m] [--scopes SCOPE,...]
 codator mcp share
 codator doctor [codex|claude]
 codator status [--json] [--refresh] [--model MODEL] [codex|claude]
-codator status --watch [codex|claude]                          (Phase 3)
+codator status [--json] [--refresh] agy                        (COD-12)
+codator status --watch [codex|claude|agy]                      (Phase 3)
 codator daemon status|stop                                     (Phase 2)
 codator snapshot export | import FILE [--hold SECONDS]         (Phase 3)
 codator codex [--account NAME] [native arguments]
@@ -56,6 +57,11 @@ codator --help
 - **Grammar is the Go grammar** (`cli.go`), plus `--model MODEL` for `status`. `--model` takes one value, may
   appear once, before or after the provider, and combines with `--json` and `--refresh`. It is refused with
   `--watch`. A command that is not yet built in the current phase is a usage error (exit 2).
+- **`status agy`** is a read-only quota view answered only by `codatord` (§9). It never starts the daemon,
+  looks up a native CLI or enrolls accounts; `codator agy` stays an unknown command. `agy` with `--model`
+  or a second provider is a usage error. Without a daemon that answers it, the CLI prints an agy-only
+  `unavailable` panel ("codatord unavailable") and exits 0. `--watch agy` and the plain `status` table only
+  ask for the saved result, so they never run agy.
 - **Argv[0] dispatch:** when the binary is invoked as `codex` or `claude` (basename of argv[0]) it behaves
   as `codator codex …` / `codator claude …` (`main.go:12-20`). The only supported shim layout is a
   provider-named **symlink** whose target resolves to the real file named `codator` (`install.sh:211`).
@@ -351,6 +357,14 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
 - `auth_status` is `unknown` for busy or never-probed rows. Phase 1 emits only `ok`, `auth_expired` and
   `unknown`.
 - `--model MODEL` accepts a family name or a full model id; an unrecognized value is a usage error.
+- **agy (COD-12).** `status --json agy` uses the same schema with `"provider": "agy"`. Rows carry percentages
+  only, under fixed labels: the account is `gemini`, `partner` or `other` (repeats numbered `-2`, `-3`) and
+  windows are `weekly`, `5h` or `limit-n`; no text from agy's reply is copied. `state` is `available` or
+  `exhausted` while the read is current (six minutes, or until the earliest reset), and `unknown` with the
+  previous windows in `last_good_windows` and the reason `stale since HH:MMZ` after that. `launchable` is
+  always `false` and `auth_status` is `unknown`. The report adds `agy_check`, a closed set of classes about
+  the last reply (exit, JSON, status word, counters, conversation id, counts and `poll_evidence`); it is
+  absent from every other report, so plain `status --json` is unchanged.
 
 ## 9. Daemon contract (Phase 2)
 
@@ -379,6 +393,21 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
 - The daemon never resolves native binaries from its own environment: requests carry the native paths the
   CLI resolved in the caller's process. For Claude, the CLI sends `PrepareLaunch` (proactive refresh
   check, which takes and releases the account `.lock` in the daemon) before it takes the lock for exec.
+- **agy designation (COD-12).** Optional `<store>/codatord-agy.json` (private 0600):
+  `{"mode": "off | once | poll", "agy": "/abs/path/agy", "home": "/abs/home"}`. A missing, `off` or invalid file
+  means the daemon never runs agy. The daemon runs the unmodified `agy usage --json` itself, with only `HOME`
+  (the designated home), `PATH=/usr/bin:/bin` and `LANG=C.UTF-8`, with a 20 s limit, 1 MiB stdout and 64 KiB stderr; the process group is killed at the limit or on
+  stop. Each read runs in a new private (0700) empty directory `codatord-<h>.agy-<pid>-<n>` in the socket's
+  runtime directory, removed afterwards; if it cannot be created, agy is not run and the read fails. It
+  never opens agy's own files. The daemon reads the designation only at start, so restart it after a change. `once` allows a single read, on an explicit `status agy`; the
+  attempt is saved before agy starts, so a stop or a failure still spends it. `poll` reads at start and
+  every 5 minutes, stops after "Verify your account", allows `--refresh` at most once a minute, and keeps
+  the daemon from idle-exiting; the next due time, the hold and the refresh fence survive a restart. The
+  result lives in `<store>/codatord-agy-state.json` (0600); in `once` mode a saved record without its
+  attempt counts as spent. If that file cannot be written, the reply keeps the reading and sets the
+  provider `error` to `agy reading not saved`. The request
+  is `{"type": "agy_status", "read": "cached | read | refresh"}`; an older daemon cannot decode it and
+  drops the connection, which the CLI shows as unavailable.
 - `state-v2.json` stays `schema_version: 2` in Phase 2. Phase 2 fields are additive, so a Phase 1 binary
   on rollback reads them as valid and writes unknown fields back unchanged.
 

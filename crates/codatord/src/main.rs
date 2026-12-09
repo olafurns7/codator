@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod accounts;
 #[cfg(target_os = "linux")]
+mod agy;
+#[cfg(target_os = "linux")]
 mod listener;
 
 use std::process::ExitCode;
@@ -10,6 +12,7 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use {
     accounts::Accounts,
+    agy::Agy,
     codator_cli::status_report::timestamp,
     codator_core::{
         account::{Provider, valid_label},
@@ -103,12 +106,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(signal, cancel.flag())?;
     }
+    let agy_dir = open_path_root(store.root(), false, true)?;
+    let agy = Agy::load(
+        agy_dir,
+        address.socket.with_extension("agy"),
+        cancel.clone(),
+    );
     let accounts = Accounts::new(store, config, cancel);
     accounts.recover();
     let listener = listener::Listener::open(&address.socket, activated)?;
     thread::scope(|scope| {
         if accounts.config.poll {
             scope.spawn(|| accounts.poll());
+        }
+        if agy.polling() {
+            scope.spawn(|| agy.poll());
         }
         let mut connections = Vec::<thread::ScopedJoinHandle<'_, ()>>::new();
         let mut last_activity = Instant::now();
@@ -119,7 +131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     last_activity = Instant::now();
                 } else if idle_expired(
                     listener.activated(),
-                    accounts.config.poll,
+                    accounts.config.poll || agy.polling(),
                     last_activity.elapsed(),
                 ) {
                     break;
@@ -130,9 +142,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(stream) = accept(&listener.socket)? {
                     last_activity = Instant::now();
-                    let (accounts, listener, address) = (&accounts, &listener, &address);
+                    let (accounts, agy) = (&accounts, &agy);
+                    let (listener, address) = (&listener, &address);
                     connections.push(scope.spawn(move || {
-                        handle(stream, accounts, listener, address, started_at);
+                        handle(stream, accounts, agy, listener, address, started_at);
                     }));
                 }
             }
@@ -162,6 +175,28 @@ fn only_spawned_daemons_without_polling_expire_when_idle() {
     assert!(!idle_expired(true, false, IDLE_TIMEOUT));
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn agy_poll_alone_keeps_a_spawned_daemon_alive_when_idle() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::new(temp.path()).unwrap();
+    let dir = || open_path_root(store.root(), false, true).unwrap();
+    let designation = br#"{"mode":"poll","agy":"/bin/false","home":"/"}"#;
+    dir()
+        .replace_private("codatord-agy.json", "agy.tmp", designation, 0o600)
+        .unwrap();
+    let agy = Agy::load(dir(), temp.path().join("work"), Cancel::new());
+    let config = Config::default();
+    assert!(agy.polling() && !config.poll);
+    assert!(!idle_expired(
+        false,
+        config.poll || agy.polling(),
+        IDLE_TIMEOUT
+    ));
+}
+
 #[cfg(target_os = "linux")]
 fn accept(socket: &UnixListener) -> io::Result<Option<UnixStream>> {
     let tick = TICK.try_into().unwrap();
@@ -182,6 +217,7 @@ fn accept(socket: &UnixListener) -> io::Result<Option<UnixStream>> {
 fn handle(
     stream: UnixStream,
     accounts: &Accounts,
+    agy: &Agy,
     listener: &listener::Listener,
     address: &Address,
     started_at: SystemTime,
@@ -276,6 +312,24 @@ fn handle(
                 })
                 .collect(),
         }),
+        Request::AgyStatus { read } => {
+            // A read cancelled by shutdown sends no reply.
+            let Some(report) = agy.status(read) else {
+                return;
+            };
+            let presentation = report
+                .accounts
+                .iter()
+                .map(|_| RowPresentation {
+                    unavailable: None,
+                    claude_headroom: None,
+                })
+                .collect();
+            Reply::Status {
+                report,
+                presentation,
+            }
+        }
         Request::Stop => Reply::Ok,
     };
     let _ = wire.send(&reply);

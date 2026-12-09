@@ -147,6 +147,18 @@ pub enum Request {
     },
     DaemonStatus,
     Stop,
+    /// The agy panel (COD-12). Only `Read` and `Refresh` may run agy.
+    AgyStatus {
+        read: AgyRead,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyRead {
+    Cached,
+    Read,
+    Refresh,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
