@@ -149,3 +149,20 @@ fn distinguishes_wrong_store_lost_preparation_and_connect_deadline() {
     );
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn agy_status_request_has_a_fixed_shape() {
+    use codator_ipc::AgyRead;
+    for (read, word) in [
+        (AgyRead::Cached, "cached"),
+        (AgyRead::Read, "read"),
+        (AgyRead::Refresh, "refresh"),
+    ] {
+        let wire = serde_json::to_string(&Request::AgyStatus { read }).unwrap();
+        assert_eq!(wire, format!(r#"{{"type":"agy_status","read":"{word}"}}"#));
+        let back = serde_json::from_str(&wire).unwrap();
+        assert!(matches!(back, Request::AgyStatus { read: got } if got == read));
+    }
+    let poll = r#"{"type":"agy_status","read":"poll"}"#;
+    assert!(serde_json::from_str::<Request>(poll).is_err());
+}

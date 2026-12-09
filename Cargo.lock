@@ -146,6 +146,7 @@ dependencies = [
  "codator-provider-claude",
  "codator-provider-codex",
  "rustix",
+ "serde",
  "serde_json",
  "signal-hook",
  "tempfile",

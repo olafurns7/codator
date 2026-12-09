@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod accounts;
 #[cfg(target_os = "linux")]
+mod agy;
+#[cfg(target_os = "linux")]
 mod listener;
 
 use std::process::ExitCode;
@@ -10,6 +12,7 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use {
     accounts::Accounts,
+    agy::Agy,
     codator_cli::status_report::timestamp,
     codator_core::{
         account::{Provider, valid_label},
@@ -103,6 +106,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(signal, cancel.flag())?;
     }
+    let agy_dir = open_path_root(store.root(), false, true)?;
+    let agy = Agy::load(
+        agy_dir,
+        address.socket.with_extension("agy"),
+        cancel.clone(),
+    );
     let accounts = Accounts::new(store, config, cancel);
     accounts.recover();
     let listener = listener::Listener::open(&address.socket, activated)?;
@@ -130,9 +139,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(stream) = accept(&listener.socket)? {
                     last_activity = Instant::now();
-                    let (accounts, listener, address) = (&accounts, &listener, &address);
+                    let (accounts, agy) = (&accounts, &agy);
+                    let (listener, address) = (&listener, &address);
                     connections.push(scope.spawn(move || {
-                        handle(stream, accounts, listener, address, started_at);
+                        handle(stream, accounts, agy, listener, address, started_at);
                     }));
                 }
             }
@@ -182,6 +192,7 @@ fn accept(socket: &UnixListener) -> io::Result<Option<UnixStream>> {
 fn handle(
     stream: UnixStream,
     accounts: &Accounts,
+    agy: &Agy,
     listener: &listener::Listener,
     address: &Address,
     started_at: SystemTime,
@@ -276,6 +287,24 @@ fn handle(
                 })
                 .collect(),
         }),
+        Request::AgyStatus { read } => {
+            // A read cancelled by shutdown sends no reply.
+            let Some(report) = agy.status(read) else {
+                return;
+            };
+            let presentation = report
+                .accounts
+                .iter()
+                .map(|_| RowPresentation {
+                    unavailable: None,
+                    claude_headroom: None,
+                })
+                .collect();
+            Reply::Status {
+                report,
+                presentation,
+            }
+        }
         Request::Stop => Reply::Ok,
     };
     let _ = wire.send(&reply);
