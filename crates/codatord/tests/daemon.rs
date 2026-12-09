@@ -1194,3 +1194,164 @@ fn agy_daemon_status_reply_still_decodes_with_the_old_types() {
     assert_eq!(old.pid, daemon.0.id());
     assert!(!old.config.poll && old.config.claude_refresh.is_empty());
 }
+
+impl Fixture {
+    /// Synthetic 0600 files at agy's token and state paths, watched for any open.
+    fn agy_sentinels(&self) -> (OwnedFd, PathBuf) {
+        use rustix::fs::inotify;
+        let dir = self.path("home/.gemini/antigravity-cli");
+        fs::create_dir_all(&dir).unwrap();
+        let watch =
+            inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).unwrap();
+        for name in ["antigravity-oauth-token", "jetski_state.pbtxt"] {
+            write_private(&dir.join(name), &json!("synthetic sentinel"));
+            inotify::add_watch(&watch, dir.join(name), inotify::WatchFlags::OPEN).unwrap();
+        }
+        (watch, dir.join("antigravity-oauth-token"))
+    }
+
+    fn cli_json(&self, cli: &Path, args: &[&str], home: &str) -> Value {
+        let output = self
+            .cli(cli)
+            .env("HOME", self.path(home))
+            .args(args)
+            .output();
+        let output = output.unwrap();
+        assert_code(&output, 0);
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+fn opened(watch: &OwnedFd) -> bool {
+    matches!(rustix::io::read(watch, &mut [0; 4096]), Ok(read) if read > 0)
+}
+
+fn assert_sentinels_unopened(watch: &OwnedFd, sentinel: &Path) {
+    assert!(!opened(watch), "an agy token or state file was opened");
+    drop(fs::File::open(sentinel).unwrap());
+    assert!(opened(watch), "the sentinel watch saw no positive control");
+}
+
+#[test]
+fn agy_cli_callers_share_one_read_made_with_the_designated_home() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    fixture.designate("once");
+    let _daemon = fixture.start();
+    for home in ["home-a", "home-b"] {
+        fs::create_dir(fixture.path(home)).unwrap();
+    }
+    let args = ["status", "--json", "agy"];
+    let mut command = fixture.cli(&cli);
+    command.env("HOME", fixture.path("home-b"));
+    let output = command
+        .env("HTTPS_PROXY", "http://u:MARK-p@h")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reads = fixture.agy_reads();
+    assert_eq!(reads.len(), 1);
+    let home = format!("{} ", fixture.path("agy-home").display());
+    assert!(reads[0].starts_with(&home), "{}", reads[0]);
+    assert!(!reads[0].contains("MARK-p") && !reads[0].contains("home-b"));
+    assert_eq!(first["accounts"][0]["account"], "gemini");
+    assert_eq!(first["agy_check"]["exit"], "zero");
+    let second = fixture.cli_json(&cli, &args, "home-a");
+    assert_eq!(
+        (second["accounts"].clone(), fixture.agy_reads().len()),
+        (first["accounts"].clone(), 1)
+    );
+}
+
+#[test]
+fn agy_cli_plain_table_and_watch_never_read() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    fixture.designate("once");
+    let _daemon = fixture.start();
+    let output = fixture.cli(&cli).arg("status").output().unwrap();
+    assert_code(&output, 0);
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table.contains("╭─ agy") && table.contains("no reading yet"),
+        "{table}"
+    );
+    let plain = fixture.cli_json(&cli, &["status", "--json"], "home");
+    assert!(!plain.to_string().contains("agy"), "{plain}");
+    for args in [["status", "--watch", "agy"], ["status", "agy", "--watch"]] {
+        let mut watch = fixture
+            .cli(&cli)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        watch.kill().unwrap();
+        let frame = String::from_utf8(watch.wait_with_output().unwrap().stdout).unwrap();
+        assert!(frame.contains("no reading yet"), "{frame}");
+    }
+    assert!(fixture.agy_reads().is_empty());
+    for args in [
+        &["status", "--model", "sonnet", "agy"][..],
+        &["agy"],
+        &["status", "agy", "codex"],
+    ] {
+        assert_code(&fixture.cli(&cli).args(args).output().unwrap(), 2);
+    }
+}
+
+#[test]
+fn agy_cli_without_a_daemon_prints_unavailable_and_starts_none() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let copy = fixture.path("bin/codator");
+    fs::copy(&cli, &copy).unwrap();
+    let spawned = fixture.path("spawned");
+    let fake = format!("#!/bin/sh\n: > '{}'\n", spawned.display());
+    write_executable(&fixture.path("bin/codatord"), &fake);
+    fixture.designate("once");
+    let (watch, sentinel) = fixture.agy_sentinels();
+    let started = Instant::now();
+    let output = fixture.cli(&copy).args(["status", "agy"]).output().unwrap();
+    assert_code(&output, 0);
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table.contains("│ unavailable (codatord unavailable) │"),
+        "{table}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!spawned.exists() && !fixture.address.socket.exists());
+    assert_sentinels_unopened(&watch, &sentinel);
+}
+
+#[test]
+fn agy_cli_with_an_old_daemon_prints_agy_only_unavailable() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let (watch, sentinel) = fixture.agy_sentinels();
+    let listener = UnixListener::bind(&fixture.address.socket).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            let cancel = Cancel::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut wire = Wire::new(stream, deadline, &cancel).unwrap();
+            let hello: Hello = wire.receive().unwrap();
+            wire.send(&hello).unwrap();
+            // A codatord without AgyStatus cannot decode the request and drops the connection.
+            let _ = wire.receive::<Value>();
+        });
+        let started = Instant::now();
+        let report = fixture.cli_json(&cli, &["status", "--json", "agy"], "home");
+        let unavailable = json!([{"provider": "agy", "status": "unavailable",
+            "error": "codatord unavailable"}]);
+        assert_eq!(
+            (&report["providers"], &report["accounts"]),
+            (&unavailable, &json!([]))
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    });
+    assert_sentinels_unopened(&watch, &sentinel);
+}

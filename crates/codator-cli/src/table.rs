@@ -646,6 +646,82 @@ mod tests {
     }
 
     #[test]
+    fn agy_panel_shows_fixed_labels_staleness_and_unavailable() {
+        use codator_core::agy::{self, Cache, decode};
+        use codator_core::process::Bounded;
+        let now = parse_time("2026-12-09T11:02:00Z").unwrap();
+        let reply = r#"{"status":"OK","response":"MARK-t","command":{"data":{"groups":[
+            {"name":"Gemini MARK-t","buckets":[
+                {"name":"Weekly MARK-t","remaining_fraction":0.4,"reset_time":"2026-12-12T11:00:00Z"},
+                {"name":"5h MARK-t","remaining_fraction":0,"reset_time":"2026-12-09T13:00:00Z"}]},
+            {"name":"Claude MARK-t","buckets":[{"name":"MARK-t","remaining_fraction":1}]}]}}}"#;
+        let read = |cache: &mut Cache, stdout: &str, at| {
+            let (outcome, check) = decode(&Bounded::Exited {
+                code: Some(0),
+                stdout: stdout.into(),
+                stderr: b"MARK-t".to_vec(),
+            });
+            cache.record(outcome, check, at);
+        };
+        let mut cache = Cache::default();
+        read(&mut cache, reply, now - Duration::from_secs(120));
+        let render = |provider: &StatusProvider, rows: &[StatusAccount]| {
+            let mut out = Vec::new();
+            render_panel(&mut out, provider, rows, false, now).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let ok = agy::provider("ok", None);
+        let current = render(&ok, &cache.rows(now, ""));
+        let stale = {
+            read(&mut cache, "not json", now);
+            render(&ok, &cache.rows(now, ""))
+        };
+        let unavailable = render(
+            &agy::provider("unavailable", Some("codatord unavailable")),
+            &[],
+        );
+        for (panel, texts) in [
+            (
+                &current,
+                [
+                    "agy · observed 2m ago",
+                    "WEEKLY",
+                    "5H",
+                    "LIMIT-1",
+                    "○ gemini",
+                ],
+            ),
+            (
+                &current,
+                ["● partner", " 40% 2d 23h", "  0% 1h 58m", "100%", "—"],
+            ),
+            (
+                &stale,
+                [
+                    "observed 2m ago",
+                    "○ gemini",
+                    "unknown",
+                    "stale since 11:02Z",
+                    "partner",
+                ],
+            ),
+        ] {
+            for text in texts {
+                assert!(panel.contains(text), "{text} not in\n{panel}");
+            }
+        }
+        assert!(unavailable.contains("│ unavailable (codatord unavailable) │"));
+        for panel in [&current, &stale, &unavailable] {
+            assert_aligned(panel);
+            assert!(
+                !panel.contains("MARK") && !panel.contains("Gemini"),
+                "{panel}"
+            );
+        }
+        assert!(!stale.contains('%'), "{stale}");
+    }
+
+    #[test]
     fn renders_missing_and_unavailable_providers() {
         let mut out = Vec::new();
         for (provider, status, error) in [
