@@ -119,6 +119,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if accounts.config.poll {
             scope.spawn(|| accounts.poll());
         }
+        if agy.polling() {
+            scope.spawn(|| agy.poll());
+        }
         let mut connections = Vec::<thread::ScopedJoinHandle<'_, ()>>::new();
         let mut last_activity = Instant::now();
         let result = (|| {
@@ -128,7 +131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     last_activity = Instant::now();
                 } else if idle_expired(
                     listener.activated(),
-                    accounts.config.poll,
+                    accounts.config.poll || agy.polling(),
                     last_activity.elapsed(),
                 ) {
                     break;
@@ -170,6 +173,28 @@ fn only_spawned_daemons_without_polling_expire_when_idle() {
     assert!(idle_expired(false, false, IDLE_TIMEOUT));
     assert!(!idle_expired(false, true, IDLE_TIMEOUT));
     assert!(!idle_expired(true, false, IDLE_TIMEOUT));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn agy_poll_alone_keeps_a_spawned_daemon_alive_when_idle() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::new(temp.path()).unwrap();
+    let dir = || open_path_root(store.root(), false, true).unwrap();
+    let designation = br#"{"mode":"poll","agy":"/bin/false","home":"/"}"#;
+    dir()
+        .replace_private("codatord-agy.json", "agy.tmp", designation, 0o600)
+        .unwrap();
+    let agy = Agy::load(dir(), temp.path().join("work"), Cancel::new());
+    let config = Config::default();
+    assert!(agy.polling() && !config.poll);
+    assert!(!idle_expired(
+        false,
+        config.poll || agy.polling(),
+        IDLE_TIMEOUT
+    ));
 }
 
 #[cfg(target_os = "linux")]

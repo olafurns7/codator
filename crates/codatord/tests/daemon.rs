@@ -985,14 +985,17 @@ exit "$(/bin/cat '{root}/agy-code' 2>/dev/null || echo 0)"
         log.lines().map(str::to_owned).collect()
     }
 
-    /// Start with daemon stderr appended to `daemon.err`.
+    /// Start with daemon stderr appended to `daemon.err` and one agy second as 5 ms: `poll`
+    /// reads every 1.5 s and fences refreshes for 0.3 s.
     fn start_logged(&self) -> Running {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path("daemon.err"))
             .unwrap();
-        let daemon = Running(self.command(DAEMON).stderr(log).spawn().unwrap());
+        let mut command = self.command(DAEMON);
+        command.env("CODATOR_TEST_AGY_SECOND_MS", "5").stderr(log);
+        let daemon = Running(command.spawn().unwrap());
         assert_eq!(self.wait_ready().pid, daemon.0.id());
         daemon
     }
@@ -1000,6 +1003,14 @@ exit "$(/bin/cat '{root}/agy-code' 2>/dev/null || echo 0)"
     fn stop(&self, mut daemon: Running) {
         assert!(matches!(self.call(&Request::Stop), Ok(Reply::Ok)));
         daemon.wait();
+    }
+
+    fn wait_agy_reads(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.agy_reads().len() < count {
+            assert!(Instant::now() < deadline, "agy read {count} never happened");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn agy_state(&self) -> String {
@@ -1079,13 +1090,58 @@ fn agy_daemon_stop_cancels_a_read_and_the_attempt_stays_spent() {
     assert_eq!(state["agy_check"]["exit"], "cancelled");
     assert!(state["once_attempted_at"].is_string());
     fs::remove_file(fixture.path("agy-slow")).unwrap();
-    let _daemon = fixture.start();
+    let daemon = fixture.start();
     let report = fixture.agy(AgyRead::Read).unwrap();
     assert_eq!(
         report.accounts[0].reason.as_deref(),
         Some("single read used")
     );
     assert_eq!(fixture.agy_reads().len(), 1);
+    fixture.stop(daemon);
+    fixture.designate("poll");
+    let _daemon = fixture.start_logged();
+    fixture.wait_agy_reads(2);
+}
+
+#[test]
+fn agy_daemon_poll_reads_once_per_due_time_and_holds_on_verify() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let daemon = fixture.start_logged();
+    let reads = || fixture.agy_reads().len();
+    fixture.wait_agy_reads(1);
+    let report = fixture.agy(AgyRead::Read).unwrap();
+    assert_eq!((report.accounts[0].state, reads()), ("available", 1));
+    fixture.wait_agy_reads(2);
+    fs::write(fixture.path("agy-code"), "1").unwrap();
+    let failed = fixture.agy(AgyRead::Refresh).unwrap();
+    let refreshed = Instant::now();
+    let reason = failed.accounts[0].reason.clone().unwrap();
+    assert!(
+        reason.starts_with("stale since") && reads() == 3,
+        "{reason}"
+    );
+    fixture.agy(AgyRead::Refresh).unwrap();
+    fixture.agy(AgyRead::Read).unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(reads(), 3, "a fenced refresh or an early read ran agy");
+    fixture.wait_agy_reads(4);
+    assert!(refreshed.elapsed() >= Duration::from_millis(1450));
+    fs::write(fixture.path("agy-stderr"), "Verify your account").unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    let held = fixture.agy(AgyRead::Refresh).unwrap();
+    let reason = held.accounts[0].reason.clone().unwrap();
+    assert!(
+        reason.starts_with("agy asks to verify") && reads() == 5,
+        "{reason}"
+    );
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(reads(), 5, "verify did not hold reads");
+    fs::remove_file(fixture.path("agy-stderr")).unwrap();
+    fs::remove_file(fixture.path("agy-code")).unwrap();
+    let report = fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!((report.accounts[0].state, reads()), ("available", 6));
+    fixture.stop(daemon);
 }
 
 #[test]
