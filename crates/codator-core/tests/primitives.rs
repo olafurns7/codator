@@ -1,7 +1,7 @@
 use codator_core::account::{Provider, valid_label};
 use codator_core::cancel::Cancel;
 use codator_core::failure::{ProbeFailureKind, classify_native_error, probe_failure_reason};
-use codator_core::process::{WaitResult, probe_command, wait_probe};
+use codator_core::process::{Bounded, WaitResult, probe_command, run_bounded, wait_probe};
 use codator_core::state::{Loaded, StateError, StateIo};
 use codator_core::store::{AccountLock, LockError, Store};
 use rustix::process::Signal;
@@ -471,4 +471,139 @@ fn unsafe_account_lock_is_refused_without_changing_the_target() {
         Err(LockError::Other(_))
     ));
     assert_eq!(mode(&lock), 0o644);
+}
+
+/// Runs `script` with the temp dir as `$1`; returns the result and how long it took.
+fn bounded(script: &str, dir: &Path, timeout: Duration, cancel: &Cancel) -> (Bounded, Duration) {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", script, "bounded"]).arg(dir);
+    let started = Instant::now();
+    let result = run_bounded(command, timeout, cancel);
+    (result, started.elapsed())
+}
+
+/// True once the process in `file` is gone or a zombie, within 2 s.
+fn ended(file: &Path) -> bool {
+    let pid = fs::read_to_string(file).unwrap();
+    let stat = format!("/proc/{}/stat", pid.trim());
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        let alive = fs::read_to_string(&stat).is_ok_and(|data| {
+            data.rsplit_once(") ")
+                .is_some_and(|(_, f)| !f.starts_with('Z'))
+        });
+        if !alive {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn bounded_run_limits_stdout_and_drains_a_stderr_flood_first() {
+    let temp = tempdir();
+    let cancel = Cancel::new();
+    let second = Duration::from_secs(5);
+    let (result, _) = bounded(
+        "head -c 1048576 /dev/zero; echo $$ > \"$1/pid\"",
+        temp.path(),
+        second,
+        &cancel,
+    );
+    assert!(
+        matches!(result, Bounded::Exited { code: Some(0), ref stdout, .. } if stdout.len() == 1 << 20)
+    );
+    assert!(ended(&temp.path().join("pid")), "child not reaped");
+    let (result, took) = bounded(
+        "head -c 1048577 /dev/zero; sleep 30",
+        temp.path(),
+        second,
+        &cancel,
+    );
+    assert!(
+        matches!(result, Bounded::Overflow) && took < second,
+        "{took:?}"
+    );
+    let flood = "head -c 65000 /dev/zero >&2; head -c 300000 /dev/zero; printf MARK-b7 >&2; exit 3";
+    let (result, _) = bounded(flood, temp.path(), second, &cancel);
+    let Bounded::Exited {
+        code: Some(3),
+        stdout,
+        stderr,
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!((stdout.len(), stderr.len()), (300_000, 65_007));
+    let (result, took) = bounded(
+        "head -c 70000 /dev/zero >&2; echo MARK-b7; sleep 30",
+        temp.path(),
+        second,
+        &cancel,
+    );
+    assert!(matches!(result, Bounded::Overflow) && took < second);
+    assert!(!format!("{result:?}").contains("MARK"));
+}
+
+#[test]
+fn bounded_run_kills_the_group_at_the_deadline_and_on_cancel() {
+    let temp = tempdir();
+    let script = "sleep 30 & echo $! > \"$1/pid\"; echo MARK-b7; wait";
+    let (result, took) = bounded(
+        script,
+        temp.path(),
+        Duration::from_millis(300),
+        &Cancel::new(),
+    );
+    assert!(matches!(result, Bounded::TimedOut), "{result:?}");
+    assert!(took < Duration::from_millis(1300) && ended(&temp.path().join("pid")));
+    let cancel = Cancel::new();
+    let (result, took) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.cancel();
+        });
+        bounded(script, temp.path(), Duration::from_secs(20), &cancel)
+    });
+    assert!(matches!(result, Bounded::Cancelled), "{result:?}");
+    assert!(took < Duration::from_millis(1200) && ended(&temp.path().join("pid")));
+    let missing = run_bounded(
+        std::process::Command::new(temp.path().join("absent")),
+        Duration::from_secs(1),
+        &cancel,
+    );
+    assert!(matches!(missing, Bounded::SpawnFailed));
+}
+
+#[test]
+fn bounded_run_returns_while_descendants_hold_the_pipes() {
+    let temp = tempdir();
+    for (spawn, killed) in [("sleep 30", true), ("setsid sleep 30", false)] {
+        let script = format!("{spawn} & echo $! > \"$1/pid\"; echo done");
+        let (result, took) = bounded(
+            &script,
+            temp.path(),
+            Duration::from_secs(10),
+            &Cancel::new(),
+        );
+        let Bounded::Exited {
+            code: Some(0),
+            stdout,
+            ..
+        } = result
+        else {
+            panic!("{result:?}")
+        };
+        assert_eq!(stdout, b"done\n");
+        assert!(took < Duration::from_secs(1), "{spawn}: {took:?}");
+        let pid = temp.path().join("pid");
+        if killed {
+            assert!(ended(&pid), "group member survived");
+        } else {
+            let pid = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+            let pid = rustix::process::Pid::from_raw(pid).unwrap();
+            rustix::process::kill_process(pid, Signal::KILL).unwrap();
+        }
+    }
 }
