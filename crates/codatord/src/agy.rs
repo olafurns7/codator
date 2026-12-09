@@ -71,9 +71,10 @@ impl Schedule {
             Some(SystemTime::now().duration_since(at).unwrap_or_default())
         };
         let next = match ago(&cache.read_at) {
-            _ if cache.verify() => None,
-            Some(ago) => Some(now + seconds(POLL_EVERY).saturating_sub(ago)),
+            // Never read, or the last read was cancelled (plan 2.6): read at start, even in a hold.
             None => Some(now),
+            Some(_) if cache.verify() => None,
+            Some(ago) => Some(now + seconds(POLL_EVERY).saturating_sub(ago)),
         };
         let refreshed = ago(&cache.refreshed_at).and_then(|ago| now.checked_sub(ago));
         Self { next, refreshed }
@@ -122,12 +123,18 @@ impl Agy {
         }) {
             None | Some((_, Ok(None))) => Cache::default(),
             Some((mode, Ok(Some(bytes)))) => match serde_json::from_slice::<Cache>(&bytes) {
-                // A saved `once` record always holds its attempt; one without it, and without
-                // the reading a `poll` record holds, is incomplete.
+                // A saved `once` record always holds its attempt. Only a `poll` record, with a
+                // reading and an explicit null attempt, may lack it; any other is damaged.
                 Ok(cache)
                     if mode == Mode::Once
                         && cache.once_attempted_at.is_none()
-                        && cache.agy_check.is_none() =>
+                        && !(cache.agy_check.is_some()
+                            && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(
+                                |record| {
+                                    record.get("once_attempted_at")
+                                        == Some(&serde_json::Value::Null)
+                                },
+                            )) =>
                 {
                     spent(cache)
                 }
@@ -208,7 +215,7 @@ impl Agy {
                     return false;
                 }
                 cache.once_attempted_at = Some(agy::timestamp(SystemTime::now()));
-                self.save(&cache)
+                self.saved(self.save(&cache))
             }
             (Mode::Poll, AgyRead::Read) => schedule.next.is_some_and(|at| now >= at),
             (Mode::Poll, AgyRead::Refresh) => {
@@ -218,11 +225,16 @@ impl Agy {
                 if fenced {
                     return false;
                 }
-                schedule.refreshed = Some(now);
                 // The admission is on disk before agy starts, so a kill cannot reopen the fence.
+                // If it cannot be saved, agy does not run and the fence stays open.
                 let mut cache = self.cache.lock().unwrap();
-                cache.refreshed_at = Some(agy::precise(SystemTime::now()));
-                self.save(&cache)
+                let previous = cache.refreshed_at.replace(agy::precise(SystemTime::now()));
+                if !self.saved(self.save(&cache)) {
+                    cache.refreshed_at = previous;
+                    return false;
+                }
+                schedule.refreshed = Some(now);
+                true
             }
             _ => false,
         }
@@ -258,6 +270,12 @@ impl Agy {
         let saved = self.save(&cache);
         self.unsaved.store(!saved, Ordering::Relaxed);
         outcome
+    }
+
+    /// Record whether a save before a read worked, so the reply carries the write error.
+    fn saved(&self, saved: bool) -> bool {
+        self.unsaved.store(!saved, Ordering::Relaxed);
+        saved
     }
 
     fn save(&self, cache: &Cache) -> bool {

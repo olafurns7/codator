@@ -949,6 +949,7 @@ impl Fixture {
         if !agy.exists() {
             let script = format!(
                 r#"#!/bin/sh
+echo $$ > '{root}/agy-pid'
 printf '%s %s\n' "$HOME" "$(/usr/bin/env | /usr/bin/tr '\n' ' ')" >> '{root}/agy-log'
 printf '%s %s %s\n' "$(/bin/pwd)" "$(/usr/bin/stat -c %a .)" "$(/bin/ls -A | /usr/bin/wc -l)" >> '{root}/agy-cwd'
 : > leftover
@@ -1027,6 +1028,25 @@ exit "$(/bin/cat '{root}/agy-code' 2>/dev/null || echo 0)"
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.agy(AgyRead::Cached).unwrap().accounts[0].account != "gemini" {
             assert!(Instant::now() < deadline, "no completed agy reading");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Kill the fake's process group, which a killed daemon leaves running, and wait for it.
+    fn stop_fake_group(&self) {
+        let pid = fs::read_to_string(self.path("agy-pid")).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        let stat = format!("/proc/{}/stat", pid.as_raw_nonzero());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::read_to_string(&stat).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, s)| !s.starts_with('Z'))
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "the fake agy group is still running"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1301,6 +1321,7 @@ fn agy_daemon_poll_refresh_cut_short_keeps_its_fence_or_is_retried() {
                 fixture.stop(daemon);
             } else {
                 drop(daemon); // SIGKILL while agy runs
+                fixture.stop_fake_group();
             }
             assert!(refresh.join().unwrap().is_none());
         });
@@ -1319,6 +1340,55 @@ fn agy_daemon_poll_refresh_cut_short_keeps_its_fence_or_is_retried() {
         }
         fixture.stop(daemon);
     }
+}
+
+#[test]
+fn agy_daemon_poll_retries_a_verify_refresh_cancelled_by_a_stop() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    fs::write(fixture.path("agy-code"), "1").unwrap();
+    fs::write(fixture.path("agy-stderr"), "Verify your account").unwrap();
+    let daemon = fixture.start_scaled("50");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.agy(AgyRead::Cached).unwrap().accounts[0]
+        .reason
+        .as_deref()
+        != Some("agy asks to verify the account")
+    {
+        assert!(Instant::now() < deadline, "no verify reading");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(fixture.path("agy-slow"), "").unwrap();
+    std::thread::scope(|scope| {
+        let refresh = scope.spawn(|| fixture.agy(AgyRead::Refresh));
+        fixture.wait_agy_reads(2);
+        fixture.stop(daemon);
+        assert!(refresh.join().unwrap().is_none());
+    });
+    fs::remove_file(fixture.path("agy-slow")).unwrap();
+    let daemon = fixture.start_scaled("50");
+    fixture.wait_agy_reads(3);
+    fixture.stop(daemon);
+}
+
+#[test]
+fn agy_daemon_refresh_whose_admission_cannot_be_saved_neither_runs_nor_fences() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let daemon = fixture.start_scaled("50");
+    fixture.wait_agy_reading();
+    let state = fixture.store.root().join("codatord-agy-state.json");
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    let refresh = || {
+        let report = fixture.agy(AgyRead::Refresh).unwrap();
+        let error = report.providers[0].error.clone();
+        (error, fixture.agy_reads().len())
+    };
+    assert_eq!(refresh(), (Some("agy reading not saved".into()), 1));
+    fs::remove_dir(&state).unwrap();
+    assert_eq!(refresh(), (None, 2), "the failed save used up the refresh");
+    fixture.stop(daemon);
 }
 
 #[test]
@@ -1341,7 +1411,7 @@ fn agy_daemon_once_after_poll_still_has_its_one_read() {
 
 #[test]
 fn agy_daemon_once_counts_an_incomplete_or_unsaved_state_as_spent() {
-    for broken in ["incomplete", "unsaved"] {
+    for broken in ["incomplete", "unsaved", "damaged"] {
         let fixture = Fixture::new();
         fixture.designate("once");
         let state = fixture.store.root().join("codatord-agy-state.json");
@@ -1362,13 +1432,19 @@ fn agy_daemon_once_counts_an_incomplete_or_unsaved_state_as_spent() {
             fs::remove_file(&state).unwrap();
             write_private(&state, &json!({}));
         }
+        if broken == "damaged" {
+            // A complete once record with only its attempt field removed.
+            let mut record: Value = serde_json::from_str(&fixture.agy_state()).unwrap();
+            record.as_object_mut().unwrap().remove("once_attempted_at");
+            fs::remove_file(&state).unwrap();
+            write_private(&state, &record);
+        }
         let daemon = fixture.start();
         let report = fixture.agy(AgyRead::Read).unwrap();
         let reason = report.accounts[0].reason.as_deref();
-        assert_eq!(
-            (reason, fixture.agy_reads().len()),
-            (Some("single read used"), 1)
-        );
+        // The damaged record keeps its reading, so its row shows instead of the idle reason.
+        let idle = (broken != "damaged").then_some("single read used");
+        assert_eq!((reason, fixture.agy_reads().len()), (idle, 1));
         fixture.stop(daemon);
     }
 }
