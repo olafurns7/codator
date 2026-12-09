@@ -542,13 +542,18 @@ fn busy_accounts_are_visible_and_skipped_without_a_probe() {
     let fix = Fixture::new();
     let account = fix.account(Provider::Codex, "work");
     let lock = fix.store.lock(Provider::Codex, "work").unwrap();
-    let output = fix.command(&["codex", "exec"]).output().unwrap();
+    let output = fix
+        .command(&["codex", "exec"])
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "0")
+        .output()
+        .unwrap();
     assert_code(&output, 1);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("no eligible codex accounts (work: busy)")
     );
     let output = fix
         .command(&["codex", "--account", "work", "exec"])
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "0")
         .output()
         .unwrap();
     assert_code(&output, 1);
@@ -561,11 +566,77 @@ fn busy_accounts_are_visible_and_skipped_without_a_probe() {
     assert!(row["available_at"].is_null());
     assert!(!account.native_dir.join(".probe-count").exists());
     let other = fix.account(Provider::Codex, "other");
-    assert_code(&fix.command(&["codex", "exec"]).output().unwrap(), 0);
+    // A free account is taken at once; the busy one is not waited for.
+    let started = Instant::now();
+    let output = fix
+        .command(&["codex", "exec"])
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "5000")
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("waiting"));
     assert!(
         fix.captured("env")
             .contains(&format!("CODEX_HOME={}\n", other.native_dir.display()))
     );
+    lock.release().unwrap();
+}
+
+/// Holds the account lock on another thread and releases it after `hold`.
+fn hold_lock(fix: &Fixture, name: &str, hold: Duration) -> std::thread::JoinHandle<()> {
+    let lock = fix.store.lock(Provider::Codex, name).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(hold);
+        lock.release().unwrap();
+    })
+}
+
+#[test]
+fn launches_wait_a_bounded_time_for_a_busy_account() {
+    let fix = Fixture::new();
+    fix.account(Provider::Codex, "work");
+    for args in [
+        &["codex", "--account", "work", "exec"][..],
+        &["codex", "exec"],
+    ] {
+        let holder = hold_lock(&fix, "work", Duration::from_millis(700));
+        let output = fix
+            .command(args)
+            .env("CODATOR_TEST_LOCK_WAIT_MS", "10000")
+            .output()
+            .unwrap();
+        holder.join().unwrap();
+        assert_code(&output, 0);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let notice = if args.len() == 4 {
+            "codator: waiting for codex account work (busy)"
+        } else {
+            "codator: waiting for a busy codex account"
+        };
+        assert!(stderr.contains(notice), "{args:?}: {stderr}");
+        assert!(stderr.contains("using codex account work"), "{stderr}");
+    }
+
+    // A lock held past the wait still refuses, with today's message.
+    let lock = fix.store.lock(Provider::Codex, "work").unwrap();
+    for (args, message) in [
+        (
+            &["codex", "exec"][..],
+            "no eligible codex accounts (work: busy)",
+        ),
+        (&["codex", "--account", "work", "exec"], "account is busy"),
+    ] {
+        let started = Instant::now();
+        let output = fix
+            .command(args)
+            .env("CODATOR_TEST_LOCK_WAIT_MS", "300")
+            .output()
+            .unwrap();
+        assert_code(&output, 1);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
     lock.release().unwrap();
 }
 
@@ -1261,7 +1332,11 @@ fn share_config_before_account_lock_and_exec() {
     write_private(&profile, r#"{"model":"opus","profile":true}"#);
     let launch = ["claude", "--account", "work", "--model", "sonnet"];
     let lock = fix.store.lock(Provider::Claude, "work").unwrap();
-    let output = fix.command(&launch).output().unwrap();
+    let output = fix
+        .command(&launch)
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "0")
+        .output()
+        .unwrap();
     assert_code(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("account is busy"));
     assert_eq!(fs::read_link(&profile).unwrap(), shared);

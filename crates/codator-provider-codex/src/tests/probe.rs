@@ -223,6 +223,33 @@ fn isolated_app_server_uses_protocol_fixture_and_ignores_other_ids() {
         "unused",
     );
     assert!(!unknown_plan.quota.subscription && !can_launch_explicit(&unknown_plan.quota));
+    assert_eq!(
+        unknown_plan.quota.reason,
+        r#"account plan "free" is not a verified subscription"#
+    );
+}
+
+#[test]
+fn unverified_plan_names_only_short_plain_plans() {
+    assert_eq!(
+        unverified_plan(None),
+        "account plan is not a verified subscription"
+    );
+    assert_eq!(
+        unverified_plan(Some(" ")),
+        "account plan is not a verified subscription"
+    );
+    assert_eq!(
+        unverified_plan(Some("pro_v2")),
+        r#"account plan "pro_v2" is not a verified subscription"#
+    );
+    for odd in ["Pro", "pro plan", "a\"b", &"x".repeat(33)] {
+        assert_eq!(
+            unverified_plan(Some(odd)),
+            "account plan (unrecognised name) is not a verified subscription",
+            "{odd:?}"
+        );
+    }
 }
 
 #[test]

@@ -137,7 +137,7 @@ fn probe_native(
     } else if !subscription_plan(identity.plan_type.as_deref().unwrap_or_default()) {
         Quota {
             email,
-            reason: "account plan is not a verified subscription".into(),
+            reason: unverified_plan(identity.plan_type.as_deref()),
             ..Quota::default()
         }
     } else {
@@ -166,6 +166,23 @@ fn probe_native(
             ..AccountDetails::default()
         },
         ..ProbeOutcome::default()
+    }
+}
+
+/// Names the plan the account reported, so an operator can tell a lapsed plan from a plan name
+/// the allowlist lacks. Only a short `[a-z0-9_]` name is echoed.
+fn unverified_plan(plan: Option<&str>) -> String {
+    match plan.map(str::trim).filter(|plan| !plan.is_empty()) {
+        None => "account plan is not a verified subscription".into(),
+        Some(plan)
+            if plan.len() <= 32
+                && plan.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                }) =>
+        {
+            format!("account plan \"{plan}\" is not a verified subscription")
+        }
+        Some(_) => "account plan (unrecognised name) is not a verified subscription".into(),
     }
 }
 

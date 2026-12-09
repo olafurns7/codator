@@ -132,7 +132,9 @@ cannot be combined with `--json`, `--refresh` or `--model`.
 
 Automatic selection uses verified subscriptions with fresh quota for the
 requested model. Each status row shows the account state and any known quota
-windows. A busy row means a Codator operation holds the account lock. A
+windows. A busy row means a Codator operation holds the account lock. A launch
+waits up to 30 seconds for a busy account when no other account is free, which
+covers a status or selection check running at the same time. A
 previously verified subscription may be selected explicitly with `--account`
 during a probe outage if it has no applicable auth or quota denial. An exhausted
 Codex account with usable credits stays eligible with zero headroom.

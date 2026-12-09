@@ -24,7 +24,40 @@ use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long a launch waits for a busy account: longer than one 20 s native probe, so a status
+/// or selection probe that holds the account lock always finishes first.
+const LAUNCH_LOCK_WAIT: Duration = Duration::from_secs(30);
+const BUSY_RETRY: Duration = Duration::from_millis(250);
+
+fn launch_lock_deadline() -> Instant {
+    #[cfg(debug_assertions)]
+    if let Some(wait) = std::env::var("CODATOR_TEST_LOCK_WAIT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Instant::now() + Duration::from_millis(wait);
+    }
+    Instant::now() + LAUNCH_LOCK_WAIT
+}
+
+/// Take an account lock for a launch, waiting up to `deadline` if another operation holds it.
+fn lock_for_launch(
+    store: &Store,
+    provider: Provider,
+    name: &str,
+    deadline: Instant,
+    cancel: &Cancel,
+) -> Result<AccountLock, LockError> {
+    match store.lock(provider, name) {
+        Err(LockError::Busy) if !cancel.is_cancelled() && Instant::now() < deadline => {
+            eprintln!("codator: waiting for {provider} account {name} (busy)");
+            store.lock_until(provider, name, deadline, cancel)
+        }
+        result => result,
+    }
+}
 
 pub fn execute(invocation: Invocation) -> Result<(), String> {
     match invocation {
@@ -241,6 +274,7 @@ fn launch(
         ));
     }
 
+    let deadline = launch_lock_deadline();
     let runtime = OnceCell::new();
     let default_model = || *runtime.get_or_init(|| claude::runtime_default(&native, cancel));
     let mut reconcile = None;
@@ -273,6 +307,7 @@ fn launch(
                     name.is_some(),
                     candidates,
                     &address,
+                    deadline,
                     cancel,
                 )? {
                     DaemonSelection::Locked {
@@ -316,9 +351,9 @@ fn launch(
         probe(store, &state, account, model, false, cancel)
     };
     let (selected, lock) = if let Some(name) = name {
-        select_explicit(store, provider, name, accounts, &probe)?
+        select_explicit(store, provider, name, accounts, &probe, deadline, cancel)?
     } else {
-        select_best(store, provider, accounts, &probe, cancel)?
+        select_best(store, provider, accounts, &probe, deadline, cancel)?
     };
     validate_profile(store, &selected.account)?;
     exec_selected(store, &native, args, selected, lock, cancel)
@@ -341,55 +376,96 @@ fn take_daemon_selection(
     explicit: bool,
     candidates: Vec<codator_ipc::LaunchCandidate>,
     address: &Address,
+    deadline: Instant,
     cancel: &Cancel,
 ) -> Result<DaemonSelection, String> {
-    let mut skipped = Vec::new();
-    for candidate in candidates {
-        check_cancel(cancel)?;
-        let name = &candidate.account;
-        let selected = (|| {
-            let account = profile(store.accounts(provider)?, provider, name)?;
-            if candidate.native_dir != account.native_dir {
-                return Err("selected profile has an unsafe native directory".into());
-            }
-            if provider == Provider::Claude {
-                match daemon::prepare(address, name, cancel) {
-                    Ok(Reply::Ok) => {}
-                    Ok(Reply::Error { code, message }) if code == "E_PREPARE" => {
-                        return Err(message);
-                    }
-                    Err(codator_ipc::Error::LostReply) => {
-                        return Ok(DaemonSelection::Fallback {
-                            lost_prepare: Some(name.clone()),
-                        });
-                    }
-                    _ => return Ok(DaemonSelection::Fallback { lost_prepare: None }),
+    let names: Vec<String> = candidates.iter().map(|c| c.account.clone()).collect();
+    let mut candidates: Vec<_> = candidates.into_iter().map(Some).collect();
+    let mut skipped = vec![String::new(); names.len()];
+    let mut pending: Vec<usize> = (0..names.len()).collect();
+    let mut waiting = false;
+    loop {
+        let mut busy = Vec::new();
+        for index in pending {
+            check_cancel(cancel)?;
+            let name = &names[index];
+            let candidate = candidates[index].as_ref().expect("pending candidate");
+            // An explicit launch has one candidate and waits for it. Automatic selection tries
+            // every candidate without waiting first, then retries only the busy ones.
+            let wait = if explicit { deadline } else { Instant::now() };
+            match take_candidate(store, provider, candidate, address, wait, cancel) {
+                Ok(Taken::Locked(account, lock)) => {
+                    let summary = candidates[index].take().expect("pending candidate").quota;
+                    return Ok(DaemonSelection::Locked {
+                        account,
+                        summary,
+                        lock,
+                    });
                 }
+                Ok(Taken::Fallback(lost_prepare)) => {
+                    return Ok(DaemonSelection::Fallback { lost_prepare });
+                }
+                Err(reason) if !explicit => {
+                    if reason == "account is busy" {
+                        skipped[index] = format!("{name}: busy");
+                        busy.push(index);
+                    } else {
+                        skipped[index] = format!("{name}: {reason}");
+                    }
+                }
+                Err(reason) => return Err(reason),
             }
-            let lock = store.lock(provider, name).map_err(|err| err.to_string())?;
-            validate_profile(store, &account)?;
-            Ok(DaemonSelection::Locked {
-                account,
-                summary: candidate.quota,
-                lock,
-            })
-        })();
-        match selected {
-            Err(reason) if !explicit => {
-                let reason = if reason == "account is busy" {
-                    "busy"
-                } else {
-                    &reason
-                };
-                skipped.push(format!("{name}: {reason}"));
+        }
+        let now = Instant::now();
+        if busy.is_empty() || now >= deadline {
+            return Err(format!(
+                "no eligible {provider} accounts ({})",
+                skipped.join("; ")
+            ));
+        }
+        if !waiting {
+            eprintln!("codator: waiting for a busy {provider} account");
+            waiting = true;
+        }
+        std::thread::sleep(BUSY_RETRY.min(deadline - now));
+        pending = busy;
+    }
+}
+
+enum Taken {
+    Locked(Account, AccountLock),
+    Fallback(Option<String>),
+}
+
+fn take_candidate(
+    store: &Store,
+    provider: Provider,
+    candidate: &codator_ipc::LaunchCandidate,
+    address: &Address,
+    deadline: Instant,
+    cancel: &Cancel,
+) -> Result<Taken, String> {
+    let name = &candidate.account;
+    let account = profile(store.accounts(provider)?, provider, name)?;
+    if candidate.native_dir != account.native_dir {
+        return Err("selected profile has an unsafe native directory".into());
+    }
+    if provider == Provider::Claude {
+        match daemon::prepare(address, name, cancel) {
+            Ok(Reply::Ok) => {}
+            Ok(Reply::Error { code, message }) if code == "E_PREPARE" => {
+                return Err(message);
             }
-            result => return result,
+            Err(codator_ipc::Error::LostReply) => return Ok(Taken::Fallback(Some(name.clone()))),
+            _ => return Ok(Taken::Fallback(None)),
         }
     }
-    Err(format!(
-        "no eligible {provider} accounts ({})",
-        skipped.join("; ")
-    ))
+    // The daemon released the lock after its probe; a concurrent probe may hold it now.
+    let lock =
+        lock_for_launch(store, provider, name, deadline, cancel).map_err(|err| err.to_string())?;
+    check_cancel(cancel)?;
+    validate_profile(store, &account)?;
+    Ok(Taken::Locked(account, lock))
 }
 
 /// The daemon may have started a refresh before losing the connection. Read its committed
@@ -420,64 +496,104 @@ fn select_explicit(
     name: &str,
     accounts: Vec<AccountEntry>,
     probe: &dyn Fn(&Account) -> Result<ProbeOutcome, String>,
+    deadline: Instant,
+    cancel: &Cancel,
 ) -> Result<(Candidate, AccountLock), String> {
     let account = profile(accounts, provider, name)?;
-    let lock = store.lock(provider, name).map_err(|err| err.to_string())?;
+    let lock =
+        lock_for_launch(store, provider, name, deadline, cancel).map_err(|err| err.to_string())?;
+    check_cancel(cancel)?;
     validate_profile(store, &account)?;
     let outcome = probe(&account)?;
     Ok((explicit_candidate(account, outcome)?, lock))
 }
 
+enum Attempt {
+    Ready(Box<Candidate>, AccountLock),
+    Busy,
+    Skipped(String),
+}
+
+fn attempt(
+    store: &Store,
+    provider: Provider,
+    entry: &AccountEntry,
+    probe: &dyn Fn(&Account) -> Result<ProbeOutcome, String>,
+) -> Result<Attempt, String> {
+    let name = &entry.name;
+    let Ok(account) = entry.account.clone() else {
+        return Ok(Attempt::Skipped(format!("{name}: unsafe profile")));
+    };
+    let lock = match store.lock(provider, name) {
+        Ok(lock) => lock,
+        Err(LockError::Busy) => return Ok(Attempt::Busy),
+        Err(LockError::Other(_)) => return Ok(Attempt::Skipped(format!("{name}: lock failed"))),
+    };
+    if validate_profile(store, &account).is_err() {
+        return Ok(Attempt::Skipped(format!("{name}: unsafe profile")));
+    }
+    let outcome = probe(&account)?;
+    Ok(match automatic_candidate(account, outcome) {
+        Ok(candidate) => Attempt::Ready(Box::new(candidate), lock),
+        Err(reason) => Attempt::Skipped(reason),
+    })
+}
+
+/// Probes every account once. When none is eligible and some were busy, retries only the busy
+/// ones until `deadline`, holding no account lock while it waits.
 fn select_best(
     store: &Store,
     provider: Provider,
     accounts: Vec<AccountEntry>,
     probe: &dyn Fn(&Account) -> Result<ProbeOutcome, String>,
+    deadline: Instant,
     cancel: &Cancel,
 ) -> Result<(Candidate, AccountLock), String> {
-    let mut skipped = Vec::new();
-    let mut candidates = Vec::new();
-    let mut locks = Vec::new();
-    for entry in accounts {
+    let mut skipped = vec![String::new(); accounts.len()];
+    let mut pending: Vec<usize> = (0..accounts.len()).collect();
+    let mut waiting = false;
+    loop {
+        let mut candidates = Vec::new();
+        let mut locks = Vec::new();
+        let mut busy = Vec::new();
+        for index in pending {
+            check_cancel(cancel)?;
+            match attempt(store, provider, &accounts[index], probe)? {
+                Attempt::Ready(candidate, lock) => {
+                    candidates.push(*candidate);
+                    locks.push(lock);
+                }
+                Attempt::Busy => {
+                    skipped[index] = format!("{}: busy", accounts[index].name);
+                    busy.push(index);
+                }
+                Attempt::Skipped(reason) => skipped[index] = reason,
+            }
+        }
         check_cancel(cancel)?;
-        let name = &entry.name;
-        let Ok(account) = entry.account else {
-            skipped.push(format!("{name}: unsafe profile"));
-            continue;
-        };
-        let lock = match store.lock(provider, name) {
-            Ok(lock) => lock,
-            Err(LockError::Busy) => {
-                skipped.push(format!("{name}: busy"));
-                continue;
-            }
-            Err(LockError::Other(_)) => {
-                skipped.push(format!("{name}: lock failed"));
-                continue;
-            }
-        };
-        if validate_profile(store, &account).is_err() {
-            skipped.push(format!("{name}: unsafe profile"));
-            continue;
+        if let Some(winner) = best_candidate(&candidates) {
+            let name = winner.account.name.clone();
+            return Ok(candidates
+                .into_iter()
+                .zip(locks)
+                .find(|(candidate, _)| candidate.account.name == name)
+                .expect("ranked candidate has an account lock"));
         }
-        let outcome = probe(&account)?;
-        match automatic_candidate(account, outcome) {
-            Ok(candidate) => {
-                candidates.push(candidate);
-                locks.push(lock);
-            }
-            Err(reason) => skipped.push(reason),
+        let now = Instant::now();
+        if busy.is_empty() || now >= deadline {
+            return Err(format!(
+                "no eligible {provider} accounts ({})",
+                skipped.join("; ")
+            ));
         }
+        drop(locks);
+        if !waiting {
+            eprintln!("codator: waiting for a busy {provider} account");
+            waiting = true;
+        }
+        std::thread::sleep(BUSY_RETRY.min(deadline - now));
+        pending = busy;
     }
-    check_cancel(cancel)?;
-    let winner = best_candidate(&candidates)
-        .ok_or_else(|| format!("no eligible {provider} accounts ({})", skipped.join("; ")))?;
-    let name = winner.account.name.clone();
-    Ok(candidates
-        .into_iter()
-        .zip(locks)
-        .find(|(candidate, _)| candidate.account.name == name)
-        .expect("ranked candidate has an account lock"))
 }
 
 fn exec_selected(
