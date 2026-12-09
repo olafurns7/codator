@@ -106,11 +106,12 @@ pub fn decode(run: &Bounded) -> (Outcome, AgyCheck) {
     if code != Some(0) {
         check.exit = "nonzero".into();
     }
-    let envelope = serde_json::from_slice::<Value>(stdout)
-        .ok()
-        .filter(Value::is_object);
-    let groups = envelope.as_ref().and_then(|value| {
+    let parsed = serde_json::from_slice::<Value>(stdout).ok();
+    if parsed.is_some() {
         check.json = "valid".into();
+    }
+    let envelope = parsed.filter(Value::is_object);
+    let groups = envelope.as_ref().and_then(|value| {
         classify(value, &mut check);
         groups(value, &mut check)
     });
@@ -244,7 +245,7 @@ fn groups(envelope: &Value, check: &mut AgyCheck) -> Option<Vec<Group>> {
                     Some(fraction) => windows.push(Window {
                         label,
                         fraction,
-                        resets_at: at.map(timestamp),
+                        resets_at: at.map(precise),
                     }),
                     None => readable = false,
                 }
@@ -318,7 +319,8 @@ impl Cache {
             Outcome::Failed(reason) | Outcome::Layout(reason) => reason,
         };
         self.failure = Some(failure.into());
-        self.failed_at = Some(timestamp(now));
+        // Staleness starts at the first failure after the last usable read.
+        self.failed_at.get_or_insert_with(|| timestamp(now));
     }
 
     pub fn verify(&self) -> bool {
@@ -343,7 +345,7 @@ impl Cache {
                 let mut row = row(&group.label, None);
                 row.observed_at = self.observed_at.clone();
                 let Some(windows) = &group.windows else {
-                    row.reason = Some(UNREADABLE.into());
+                    row.reason = Some(if self.verify() { VERIFY } else { UNREADABLE }.into());
                     return row;
                 };
                 let windows: Vec<_> = windows.iter().map(status_window).collect();
@@ -378,7 +380,7 @@ impl Cache {
                     .all(|window| window.reset_for_state.is_some())
                 {
                     let latest = exhausted.iter().filter_map(|w| w.reset_for_state).max();
-                    row.available_at = latest.map(timestamp);
+                    row.available_at = latest.map(rounded_up);
                 }
                 row.windows = windows;
                 row
@@ -403,7 +405,7 @@ fn status_window(window: &Window) -> StatusWindow {
         used_percent: Some(100.0 - remaining),
         remaining_percent: Some(remaining),
         exhausted: window.fraction == 0.0,
-        resets_at: reset.map(timestamp),
+        resets_at: reset.map(rounded_up),
         unavailable: None,
         stale_display: false,
         reset_for_state: reset,
@@ -426,6 +428,19 @@ pub fn timestamp(at: SystemTime) -> Timestamp {
     let at = OffsetDateTime::from(at);
     let at = at.replace_nanosecond(0).unwrap_or(at);
     at.format(&Rfc3339).unwrap_or_default()
+}
+
+/// Full precision, for a saved reset that state decisions compare against.
+fn precise(at: SystemTime) -> Timestamp {
+    OffsetDateTime::from(at)
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Whole seconds, never earlier than `at`.
+fn rounded_up(at: SystemTime) -> Timestamp {
+    let whole = OffsetDateTime::from(at).nanosecond() == 0;
+    timestamp(at + Duration::from_nanos(if whole { 0 } else { 999_999_999 }))
 }
 
 pub fn parse_time(text: &str) -> Option<SystemTime> {

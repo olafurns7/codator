@@ -213,6 +213,12 @@ fn freshness_follows_reads_failures_and_resets() {
     assert!(stale.windows.is_empty() && stale.headroom_percent.is_none());
     assert!(stale.last_good_windows.iter().all(|w| w.stale_display));
     assert_eq!(stale.observed_at.as_deref(), Some("2026-12-09T11:00:00Z"));
+    // A second failure inside the six minutes keeps the first onset.
+    read(&mut cache, &run(0, &json!("not json"), ""), at(3));
+    assert_eq!(
+        cache.rows(at(3), "")[0].reason.as_deref(),
+        Some("stale since 11:02Z")
+    );
     let mut later = good();
     later["command"]["data"]["groups"][0]["buckets"][1]["remaining_fraction"] = json!(0.5);
     later["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] =
@@ -246,10 +252,57 @@ fn freshness_follows_reads_failures_and_resets() {
 }
 
 #[test]
+fn verify_reason_shows_on_unreadable_rows() {
+    let now = agy::parse_time("2026-12-09T11:00:00Z").unwrap();
+    let counts = vec![json!({"name": "Requests", "remaining_amount": 40})];
+    let reply = reply(json!("OK"), json!([group("Gemini", counts)]));
+    let mut cache = Cache::default();
+    let (outcome, check) = decode(&run(0, &reply, ""));
+    cache.record(outcome, check, now);
+    assert_eq!(
+        cache.rows(now, "")[0].reason.as_deref(),
+        Some(agy::UNREADABLE)
+    );
+    let (outcome, check) = decode(&run(1, &json!(""), "Verify your account"));
+    cache.record(outcome, check, now + Duration::from_secs(60));
+    let rows = cache.rows(now + Duration::from_secs(60), "");
+    assert_eq!(rows[0].reason.as_deref(), Some(agy::VERIFY));
+}
+
+#[test]
+fn reset_keeps_fractional_seconds() {
+    let at = |text: &str| agy::parse_time(text).unwrap();
+    let buckets = vec![bucket("5h", json!(0), "2026-12-09T12:00:00.900Z")];
+    let reply = reply(json!("OK"), json!([group("Gemini", buckets)]));
+    let mut cache = Cache::default();
+    let (outcome, check) = decode(&run(0, &reply, ""));
+    cache.record(outcome, check, at("2026-12-09T11:58:00Z"));
+    let saved = serde_json::to_string(&cache).unwrap();
+    assert!(saved.contains("2026-12-09T12:00:00.9Z"), "{saved}");
+    let row = &cache.rows(at("2026-12-09T12:00:00.5Z"), "")[0];
+    assert_eq!(
+        (row.state, row.available_at.as_deref()),
+        ("exhausted", Some("2026-12-09T12:00:01Z"))
+    );
+    assert_eq!(
+        row.windows[0].resets_at.as_deref(),
+        Some("2026-12-09T12:00:01Z")
+    );
+    let row = &cache.rows(at("2026-12-09T12:00:00.9Z"), "")[0];
+    assert_eq!(row.state, "unknown");
+}
+
+#[test]
 fn report_json_keeps_no_reply_text() {
     let now = agy::parse_time("2026-12-09T11:00:00Z").unwrap();
     let mut cache = Cache::default();
-    let (outcome, check) = decode(&run(0, &good(), MARK));
+    let mut reply = good();
+    reply["conversation_id"] = json!(MARK);
+    let (outcome, check) = decode(&run(0, &reply, MARK));
+    assert_eq!(
+        (check.conversation_id.as_str(), check.poll_evidence.as_str()),
+        ("nonempty", "inconclusive")
+    );
     cache.record(outcome, check, now);
     let report = StatusReport {
         schema_version: STATUS_SCHEMA_VERSION,
@@ -304,6 +357,12 @@ fn evidence_needs_explicit_zero_counters_and_an_empty_conversation() {
             .contains(&"status not a success word".into())
     );
     assert_eq!(evidence(&run(0, &json!("{"), "")).1.json, "invalid");
+    // Valid JSON that is not an object stays an unknown layout.
+    let (verdict, check) = evidence(&run(0, &json!("[]"), ""));
+    assert_eq!(
+        (verdict.as_str(), check.json.as_str()),
+        ("inconclusive", "valid")
+    );
     let mut missing = good();
     missing.as_object_mut().unwrap().remove("conversation_id");
     let (verdict, check) = evidence(&run(0, &missing, ""));

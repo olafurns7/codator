@@ -500,6 +500,12 @@ fn ended(file: &Path) -> bool {
     false
 }
 
+/// True when the process in `file` is no longer in the process table, not even as a zombie.
+fn reaped(file: &Path) -> bool {
+    let pid = fs::read_to_string(file).unwrap();
+    !Path::new(&format!("/proc/{}", pid.trim())).exists()
+}
+
 #[test]
 fn bounded_run_limits_stdout_and_drains_a_stderr_flood_first() {
     let temp = tempdir();
@@ -514,9 +520,9 @@ fn bounded_run_limits_stdout_and_drains_a_stderr_flood_first() {
     assert!(
         matches!(result, Bounded::Exited { code: Some(0), ref stdout, .. } if stdout.len() == 1 << 20)
     );
-    assert!(ended(&temp.path().join("pid")), "child not reaped");
+    assert!(reaped(&temp.path().join("pid")), "child not reaped");
     let (result, took) = bounded(
-        "head -c 1048577 /dev/zero; sleep 30",
+        "echo $$ > \"$1/pid\"; head -c 1048577 /dev/zero; sleep 30",
         temp.path(),
         second,
         &cancel,
@@ -525,6 +531,7 @@ fn bounded_run_limits_stdout_and_drains_a_stderr_flood_first() {
         matches!(result, Bounded::Overflow) && took < second,
         "{took:?}"
     );
+    assert!(reaped(&temp.path().join("pid")), "killed child not reaped");
     let flood = "head -c 65000 /dev/zero >&2; head -c 300000 /dev/zero; printf MARK-b7 >&2; exit 3";
     let (result, _) = bounded(flood, temp.path(), second, &cancel);
     let Bounded::Exited {
@@ -568,10 +575,35 @@ fn bounded_run_kills_the_group_at_the_deadline_and_on_cancel() {
     });
     assert!(matches!(result, Bounded::Cancelled), "{result:?}");
     assert!(took < Duration::from_millis(1200) && ended(&temp.path().join("pid")));
+    // Already cancelled: the command is never executed. An exec opens the file, which the watch
+    // sees; the second run is the positive control.
+    use rustix::fs::inotify;
+    let program = temp.path().join("program");
+    fs::write(&program, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+    inotify::add_watch(&watch, &program, inotify::WatchFlags::OPEN).unwrap();
+    let opened = || matches!(rustix::io::read(&watch, &mut [0; 1024]), Ok(n) if n > 0);
+    let run = |cancel: &Cancel| {
+        let command = std::process::Command::new(&program);
+        run_bounded(command, Duration::from_secs(5), cancel)
+    };
+    assert!(matches!(run(&cancel), Bounded::Cancelled) && !opened());
+    // A parallel test's fork can briefly hold the new file open for writing (ETXTBSY).
+    let fresh = Cancel::new();
+    let mut exited = false;
+    for _ in 0..40 {
+        exited = matches!(run(&fresh), Bounded::Exited { .. });
+        if exited {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(exited && opened(), "the positive control did not run");
     let missing = run_bounded(
         std::process::Command::new(temp.path().join("absent")),
         Duration::from_secs(1),
-        &cancel,
+        &Cancel::new(),
     );
     assert!(matches!(missing, Bounded::SpawnFailed));
 }

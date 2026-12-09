@@ -52,6 +52,9 @@ pub fn run_bounded(mut command: Command, timeout: Duration, cancel: &Cancel) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if cancel.is_cancelled() {
+        return Bounded::Cancelled;
+    }
     let Ok(mut child) = command.spawn() else {
         return Bounded::SpawnFailed;
     };
