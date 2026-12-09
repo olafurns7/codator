@@ -396,12 +396,16 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
 - **agy designation (COD-12).** Optional `<store>/codatord-agy.json` (private 0600):
   `{"mode": "off | once | poll", "agy": "/abs/path/agy", "home": "/abs/home"}`. A missing, `off` or invalid file
   means the daemon never runs agy. The daemon runs the unmodified `agy usage --json` itself, with only `HOME`
-  (the designated home), `PATH=/usr/bin:/bin` and `LANG=C.UTF-8`, in a private work directory beside the
-  socket, with a 20 s limit, 1 MiB stdout and 64 KiB stderr; the process group is killed at the limit or on
-  stop. It never opens agy's own files. `once` allows a single read, on an explicit `status agy`; the
+  (the designated home), `PATH=/usr/bin:/bin` and `LANG=C.UTF-8`, with a 20 s limit, 1 MiB stdout and 64 KiB stderr; the process group is killed at the limit or on
+  stop. Each read runs in a new private (0700) empty directory `codatord-<h>.agy-<pid>-<n>` in the socket's
+  runtime directory, removed afterwards; if it cannot be created, agy is not run and the read fails. It
+  never opens agy's own files. The daemon reads the designation only at start, so restart it after a change. `once` allows a single read, on an explicit `status agy`; the
   attempt is saved before agy starts, so a stop or a failure still spends it. `poll` reads at start and
   every 5 minutes, stops after "Verify your account", allows `--refresh` at most once a minute, and keeps
-  the daemon from idle-exiting. The result lives in `<store>/codatord-agy-state.json` (0600). The request
+  the daemon from idle-exiting; the next due time, the hold and the refresh fence survive a restart. The
+  result lives in `<store>/codatord-agy-state.json` (0600); in `once` mode a saved record without its
+  attempt counts as spent. If that file cannot be written, the reply keeps the reading and sets the
+  provider `error` to `agy reading not saved`. The request
   is `{"type": "agy_status", "read": "cached | read | refresh"}`; an older daemon cannot decode it and
   drops the connection, which the CLI shows as unavailable.
 - `state-v2.json` stays `schema_version: 2` in Phase 2. Phase 2 fields are additive, so a Phase 1 binary

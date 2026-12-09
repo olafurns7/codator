@@ -71,6 +71,10 @@ pub struct Cache {
     pub failure: Option<String>,
     pub failed_at: Option<Timestamp>,
     pub agy_check: Option<AgyCheck>,
+    /// When the latest read finished and the latest refresh was allowed, so `poll` timing
+    /// survives a restart.
+    pub read_at: Option<Timestamp>,
+    pub refreshed_at: Option<Timestamp>,
 }
 
 pub fn decode(run: &Bounded) -> (Outcome, AgyCheck) {
@@ -306,6 +310,9 @@ impl Cache {
     /// Record a finished read; a cancelled read keeps only its diagnostic classes.
     pub fn record(&mut self, outcome: Outcome, check: AgyCheck, now: SystemTime) {
         self.agy_check = Some(check);
+        if outcome != Outcome::Cancelled {
+            self.read_at = Some(precise(now));
+        }
         let failure = match outcome {
             Outcome::Cancelled => return,
             Outcome::Usable(groups) => {
@@ -431,7 +438,7 @@ pub fn timestamp(at: SystemTime) -> Timestamp {
 }
 
 /// Full precision, for a saved reset that state decisions compare against.
-fn precise(at: SystemTime) -> Timestamp {
+pub fn precise(at: SystemTime) -> Timestamp {
     OffsetDateTime::from(at)
         .format(&Rfc3339)
         .unwrap_or_default()

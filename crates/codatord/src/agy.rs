@@ -5,7 +5,7 @@ use codator_cli::status_report::new_report;
 use codator_core::agy::{self, Cache, Outcome};
 use codator_core::cancel::Cancel;
 use codator_core::fsutil::Dir;
-use codator_core::process::run_bounded;
+use codator_core::process::{Bounded, run_bounded};
 use codator_core::status::StatusReport;
 use codator_ipc::AgyRead;
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 const DESIGNATION: &str = "codatord-agy.json";
@@ -23,6 +24,7 @@ const POLL_EVERY: u64 = 5 * 60;
 const REFRESH_FENCE: u64 = 60;
 const OFF: &str = "agy reading is off";
 const INVALID: &str = "invalid agy designation";
+const NOT_SAVED: &str = "agy reading not saved";
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,7 +44,11 @@ struct Designation {
 
 pub struct Agy {
     dir: Dir,
+    /// Each read runs in a new private directory `<work>-<pid>-<n>`, removed afterwards.
     work: PathBuf,
+    reads: AtomicU64,
+    /// The latest reading could not be saved.
+    unsaved: AtomicBool,
     designation: Result<Designation, &'static str>,
     cache: Mutex<Cache>,
     reading: Mutex<Schedule>,
@@ -53,6 +59,25 @@ pub struct Agy {
 struct Schedule {
     next: Option<Instant>,
     refreshed: Option<Instant>,
+}
+
+impl Schedule {
+    /// `poll` timing from the saved reading: a verification hold stays held, the next read is
+    /// due one interval after the last, and a refresh fence still applies.
+    fn restore(cache: &Cache) -> Self {
+        let now = Instant::now();
+        let ago = |at: &Option<String>| {
+            let at = at.as_deref().and_then(agy::parse_time)?;
+            Some(SystemTime::now().duration_since(at).unwrap_or_default())
+        };
+        let next = match ago(&cache.read_at) {
+            _ if cache.verify() => None,
+            Some(ago) => Some(now + seconds(POLL_EVERY).saturating_sub(ago)),
+            None => Some(now),
+        };
+        let refreshed = ago(&cache.refreshed_at).and_then(|ago| now.checked_sub(ago));
+        Self { next, refreshed }
+    }
 }
 
 /// Seconds as a duration; debug builds may scale them down for the daemon tests.
@@ -86,27 +111,35 @@ impl Agy {
             }
         });
         // An unreadable state counts as a spent attempt, so it can never cause a second read.
-        let spent = || Cache {
-            once_attempted_at: Some(agy::timestamp(SystemTime::now())),
-            ..Cache::default()
+        let now = agy::timestamp(SystemTime::now());
+        let spent = |cache| Cache {
+            once_attempted_at: Some(now.clone()),
+            ..cache
         };
-        let cache = match designation
-            .is_ok()
-            .then(|| dir.read_private_limited(STATE, 0o600, codator_ipc::MAX_FRAME))
-        {
-            None | Some(Ok(None)) => Cache::default(),
-            Some(Ok(Some(bytes))) => serde_json::from_slice(&bytes).unwrap_or_else(|_| spent()),
-            Some(Err(_)) => spent(),
+        let cache = match designation.as_ref().ok().map(|designation| {
+            let state = dir.read_private_limited(STATE, 0o600, codator_ipc::MAX_FRAME);
+            (designation.mode, state)
+        }) {
+            None | Some((_, Ok(None))) => Cache::default(),
+            Some((mode, Ok(Some(bytes)))) => match serde_json::from_slice::<Cache>(&bytes) {
+                // A saved `once` record always holds its attempt; one without it is incomplete.
+                Ok(cache) if mode == Mode::Once && cache.once_attempted_at.is_none() => {
+                    spent(cache)
+                }
+                Ok(cache) => cache,
+                Err(_) => spent(Cache::default()),
+            },
+            Some((_, Err(_))) => spent(Cache::default()),
         };
+        let reading = Mutex::new(Schedule::restore(&cache));
         Self {
             dir,
             work,
+            reads: AtomicU64::new(0),
+            unsaved: AtomicBool::new(false),
             designation,
             cache: Mutex::new(cache),
-            reading: Mutex::new(Schedule {
-                next: Some(Instant::now()),
-                refreshed: None,
-            }),
+            reading,
             cancel,
         }
     }
@@ -139,7 +172,8 @@ impl Agy {
             Some(_) => "single read used",
             None => "no reading yet",
         };
-        report.providers.push(agy::provider("ok", None));
+        let unsaved = self.unsaved.load(Ordering::Relaxed).then_some(NOT_SAVED);
+        report.providers.push(agy::provider("ok", unsaved));
         report.accounts = cache.rows(SystemTime::now(), idle);
         report.agy_check = cache.agy_check.clone();
         Some(report)
@@ -178,6 +212,8 @@ impl Agy {
                     .is_some_and(|at| now < at + seconds(REFRESH_FENCE));
                 if !fenced {
                     schedule.refreshed = Some(now);
+                    let at = agy::precise(SystemTime::now());
+                    self.cache.lock().unwrap().refreshed_at = Some(at);
                 }
                 !fenced
             }
@@ -186,22 +222,34 @@ impl Agy {
     }
 
     fn read(&self, designation: &Designation) -> Outcome {
-        // A private empty working directory; it may exist from an earlier read.
-        let _ = std::fs::DirBuilder::new().mode(0o700).create(&self.work);
-        let mut command = Command::new(&designation.agy);
-        command
-            .args(["usage", "--json"])
-            .env_clear()
-            .env("HOME", &designation.home)
-            .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
-            .current_dir(&self.work);
-        let (outcome, check) = agy::decode(&run_bounded(command, READ_TIMEOUT, &self.cancel));
+        // A new private empty working directory, or no read at all.
+        let n = self.reads.fetch_add(1, Ordering::Relaxed);
+        let work = format!("{}-{}-{n}", self.work.display(), std::process::id());
+        let (outcome, check) = match std::fs::DirBuilder::new().mode(0o700).create(&work) {
+            Ok(()) => {
+                let mut command = Command::new(&designation.agy);
+                command
+                    .args(["usage", "--json"])
+                    .env_clear()
+                    .env("HOME", &designation.home)
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("LANG", "C.UTF-8")
+                    .current_dir(&work);
+                let run = run_bounded(command, READ_TIMEOUT, &self.cancel);
+                let _ = std::fs::remove_dir_all(&work);
+                agy::decode(&run)
+            }
+            Err(_) => (
+                Outcome::Failed(agy::FAILED),
+                agy::decode(&Bounded::SpawnFailed).1,
+            ),
+        };
         let classes = serde_json::to_string(&check).unwrap_or_default();
         eprintln!("codatord: agy read {classes}");
         let mut cache = self.cache.lock().unwrap();
         cache.record(outcome.clone(), check, SystemTime::now());
-        self.save(&cache);
+        let saved = self.save(&cache);
+        self.unsaved.store(!saved, Ordering::Relaxed);
         outcome
     }
 

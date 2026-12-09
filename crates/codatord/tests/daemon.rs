@@ -950,12 +950,16 @@ impl Fixture {
             let script = format!(
                 r#"#!/bin/sh
 printf '%s %s\n' "$HOME" "$(/usr/bin/env | /usr/bin/tr '\n' ' ')" >> '{root}/agy-log'
+printf '%s %s %s\n' "$(/bin/pwd)" "$(/usr/bin/stat -c %a .)" "$(/bin/ls -A | /usr/bin/wc -l)" >> '{root}/agy-cwd'
+: > leftover
+if [ -f '{root}/agy-break-save' ]; then /bin/rm -f '{state}'; /bin/mkdir '{state}'; fi
 if [ -f '{root}/agy-slow' ]; then /bin/sleep 10; fi
 if [ -f '{root}/agy-stderr' ]; then /bin/cat '{root}/agy-stderr' >&2; fi
 /bin/cat '{root}/agy-reply'
 exit "$(/bin/cat '{root}/agy-code' 2>/dev/null || echo 0)"
 "#,
-                root = self.root.path().display()
+                root = self.root.path().display(),
+                state = self.store.root().join("codatord-agy-state.json").display()
             );
             write_executable(&agy, &script);
             fs::write(self.path("agy-reply"), AGY_GOOD).unwrap();
@@ -988,13 +992,18 @@ exit "$(/bin/cat '{root}/agy-code' 2>/dev/null || echo 0)"
     /// Start with daemon stderr appended to `daemon.err` and one agy second as 5 ms: `poll`
     /// reads every 1.5 s and fences refreshes for 0.3 s.
     fn start_logged(&self) -> Running {
+        self.start_scaled("5")
+    }
+
+    /// As `start_logged`, with one agy second as `ms` milliseconds.
+    fn start_scaled(&self, ms: &str) -> Running {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path("daemon.err"))
             .unwrap();
         let mut command = self.command(DAEMON);
-        command.env("CODATOR_TEST_AGY_SECOND_MS", "5").stderr(log);
+        command.env("CODATOR_TEST_AGY_SECOND_MS", ms).stderr(log);
         let daemon = Running(command.spawn().unwrap());
         assert_eq!(self.wait_ready().pid, daemon.0.id());
         daemon
@@ -1009,6 +1018,15 @@ exit "$(/bin/cat '{root}/agy-code' 2>/dev/null || echo 0)"
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.agy_reads().len() < count {
             assert!(Instant::now() < deadline, "agy read {count} never happened");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The fake logs before it replies: wait until a usable reading is saved.
+    fn wait_agy_reading(&self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.agy(AgyRead::Cached).unwrap().accounts[0].account != "gemini" {
+            assert!(Instant::now() < deadline, "no completed agy reading");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1181,18 +1199,156 @@ fn agy_daemon_status_reply_still_decodes_with_the_old_types() {
         poll: bool,
         claude_refresh: Vec<String>,
     }
+    /// The `DaemonStatus` shape of 182bf65, with its nested types.
     #[derive(serde::Deserialize)]
     struct OldStatus {
         pid: u32,
+        started_at: String,
+        store_root: PathBuf,
+        socket_path: PathBuf,
+        activation: OldActivation,
         config: OldConfig,
+        tracked_accounts: Vec<OldTracked>,
+    }
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    #[serde(rename_all = "snake_case")]
+    enum OldActivation {
+        Spawned,
+        SocketActivated,
+    }
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    struct OldTracked {
+        provider: OldProvider,
+        account: String,
+    }
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    #[serde(rename_all = "lowercase")]
+    enum OldProvider {
+        Codex,
+        Claude,
     }
     let fixture = Fixture::new();
+    fixture.enroll(Provider::Codex);
     fixture.designate("once");
     let daemon = fixture.start();
     let reply = serde_json::to_value(fixture.call(&Request::DaemonStatus).unwrap()).unwrap();
     let old: OldStatus = serde_json::from_value(reply["daemon_status"].clone()).unwrap();
     assert_eq!(old.pid, daemon.0.id());
     assert!(!old.config.poll && old.config.claude_refresh.is_empty());
+    assert!(codator_core::agy::parse_time(&old.started_at).is_some());
+    assert_eq!(old.store_root, fixture.store.root());
+    assert_eq!(old.socket_path, fixture.address.socket);
+    assert_eq!(old.activation, OldActivation::Spawned);
+    let codex = OldTracked {
+        provider: OldProvider::Codex,
+        account: "work".into(),
+    };
+    assert_eq!(old.tracked_accounts, [codex]);
+}
+
+#[test]
+fn agy_daemon_poll_restart_keeps_the_due_time_fence_and_hold() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let reads = || fixture.agy_reads().len();
+    // One agy second as 50 ms: reads every 15 s, refreshes fenced for 3 s.
+    let daemon = fixture.start_scaled("50");
+    fixture.wait_agy_reading();
+    fixture.stop(daemon);
+    let daemon = fixture.start_scaled("50");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(reads(), 1, "a restart read before the due time");
+    fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!(reads(), 2);
+    fixture.stop(daemon);
+    let daemon = fixture.start_scaled("50");
+    fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!(reads(), 2, "a restart cleared the refresh fence");
+    fixture.stop(daemon);
+    // A verification hold survives a restart past the due time; a refresh may lift it.
+    fs::write(fixture.path("agy-code"), "1").unwrap();
+    fs::write(fixture.path("agy-stderr"), "Verify your account").unwrap();
+    let daemon = fixture.start_logged();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fixture.agy_state().contains("agy asks to verify") {
+        assert!(Instant::now() < deadline, "no verify reading");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fixture.stop(daemon);
+    let daemon = fixture.start_logged();
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(reads(), 3, "a restart lifted the verification hold");
+    fs::remove_file(fixture.path("agy-code")).unwrap();
+    fs::remove_file(fixture.path("agy-stderr")).unwrap();
+    let report = fixture.agy(AgyRead::Refresh).unwrap();
+    assert_eq!((report.accounts[0].state, reads()), ("available", 4));
+    fixture.stop(daemon);
+}
+
+#[test]
+fn agy_daemon_once_counts_an_incomplete_or_unsaved_state_as_spent() {
+    for broken in ["incomplete", "unsaved"] {
+        let fixture = Fixture::new();
+        fixture.designate("once");
+        let state = fixture.store.root().join("codatord-agy-state.json");
+        if broken == "unsaved" {
+            fs::write(fixture.path("agy-break-save"), "").unwrap();
+        }
+        let daemon = fixture.start();
+        let first = fixture.agy(AgyRead::Read).unwrap();
+        let error = first.providers[0].error.as_deref();
+        let expected = (broken == "unsaved").then_some("agy reading not saved");
+        assert_eq!(
+            (error, first.accounts[0].account.as_str()),
+            (expected, "gemini")
+        );
+        assert_eq!(first.agy_check.unwrap().exit, "zero");
+        fixture.stop(daemon);
+        if broken == "incomplete" {
+            fs::remove_file(&state).unwrap();
+            write_private(&state, &json!({}));
+        }
+        let daemon = fixture.start();
+        let report = fixture.agy(AgyRead::Read).unwrap();
+        let reason = report.accounts[0].reason.as_deref();
+        assert_eq!(
+            (reason, fixture.agy_reads().len()),
+            (Some("single read used"), 1)
+        );
+        fixture.stop(daemon);
+    }
+}
+
+#[test]
+fn agy_daemon_reads_in_a_new_private_directory_or_not_at_all() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let daemon = fixture.start_logged();
+    fixture.wait_agy_reads(2);
+    let base = |daemon: &Running| {
+        let work = fixture.address.socket.with_extension("agy");
+        format!("{}-{}-", work.display(), daemon.0.id())
+    };
+    let poller = base(&daemon);
+    fixture.stop(daemon);
+    let cwd = fs::read_to_string(fixture.path("agy-cwd")).unwrap();
+    for (n, line) in cwd.lines().enumerate() {
+        assert_eq!(line, format!("{poller}{n} 700 0"));
+        assert!(!Path::new(&format!("{poller}{n}")).exists());
+    }
+    fs::remove_file(fixture.store.root().join("codatord-agy-state.json")).unwrap();
+    fixture.designate("once");
+    let daemon = fixture.start();
+    let taken = format!("{}0", base(&daemon));
+    fs::create_dir(&taken).unwrap();
+    let report = fixture.agy(AgyRead::Read).unwrap();
+    let reason = report.accounts[0].reason.as_deref();
+    assert_eq!(
+        (reason, fixture.agy_reads().len()),
+        (Some("agy read failed"), cwd.lines().count())
+    );
+    assert!(Path::new(&taken).is_dir());
+    fixture.stop(daemon);
 }
 
 impl Fixture {
@@ -1365,16 +1521,18 @@ fn plain_status(fixture: &Fixture, cli: &Path, json: bool) -> String {
     }
     let output = command.output().unwrap();
     assert_code(&output, 0);
-    let text = String::from_utf8(output.stdout).unwrap();
-    if !json {
-        return text;
+    let mut text = String::from_utf8(output.stdout).unwrap();
+    // Mask only the timestamp values; every other byte is compared as printed.
+    for key in [r#""generated_at": ""#, r#""observed_at": ""#] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(key) {
+            let start = from + at + key.len();
+            let end = start + text[start..].find('"').unwrap();
+            text.replace_range(start..end, "<masked>");
+            from = start;
+        }
     }
-    let mut report: Value = serde_json::from_str(&text).unwrap();
-    report["generated_at"] = "<masked>".into();
-    for row in report["accounts"].as_array_mut().unwrap() {
-        row["observed_at"] = "<masked>".into();
-    }
-    serde_json::to_string_pretty(&report).unwrap() + "\n"
+    text
 }
 
 #[test]
@@ -1406,7 +1564,7 @@ fn agy_cli_plain_output_matches_the_182bf65_baseline() {
     fixture.stop(daemon);
     fixture.designate("poll");
     let _daemon = fixture.start_logged();
-    fixture.wait_agy_reads(1);
+    fixture.wait_agy_reading();
     assert_eq!(plain_status(&fixture, &cli, true), json);
     let table = plain_status(&fixture, &cli, false);
     let panel = table

@@ -133,7 +133,9 @@ cannot be combined with `--json`, `--refresh` or `--model`.
 unmodified `agy usage --json`. It is read-only: Codator does not log in to agy,
 launch or rotate it, and never starts the daemon for it. Reading is off until
 `<store>/codatord-agy.json` designates it (`once` or `poll`, see
-[Provider contract v2](docs/provider-contract-v2.md) §9). Where it is designated,
+[Provider contract v2](docs/provider-contract-v2.md) §9); the daemon reads that
+file only when it starts, so start or restart `codatord` after writing it. Use
+`codator status --json agy` to see the reading's diagnostic classes (`agy_check`). Where it is designated,
 the plain `codator status` table also shows the saved agy panel; plain
 `status --json` is unchanged.
 

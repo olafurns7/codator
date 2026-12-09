@@ -1,51 +1,51 @@
 {
-  "accounts": [
-    {
-      "account": "work",
-      "auth_status": "ok",
-      "available_at": null,
-      "credits_balance": null,
-      "email": "codex@example.test",
-      "evaluated_model": null,
-      "headroom_percent": 53.75,
-      "known_exhausted": [],
-      "last_good_windows": [],
-      "launchable": true,
-      "login_expires_at": null,
-      "next_probe_at": null,
-      "observed_at": "<masked>",
-      "on_credits": false,
-      "org_uuid": null,
-      "provider": "codex",
-      "reason": null,
-      "reset_credits": 0,
-      "state": "available",
-      "windows": [
-        {
-          "exhausted": false,
-          "label": "5-hour limit",
-          "remaining_percent": 53.75,
-          "resets_at": null,
-          "stale_display": false,
-          "unavailable": null,
-          "used_percent": 46.25
-        }
-      ]
-    }
-  ],
-  "evaluated_model": null,
+  "schema_version": 2,
   "generated_at": "<masked>",
+  "evaluated_model": null,
   "providers": [
     {
-      "error": null,
       "provider": "codex",
-      "status": "ok"
+      "status": "ok",
+      "error": null
     },
     {
-      "error": null,
       "provider": "claude",
-      "status": "no_accounts"
+      "status": "no_accounts",
+      "error": null
     }
   ],
-  "schema_version": 2
+  "accounts": [
+    {
+      "provider": "codex",
+      "account": "work",
+      "email": "codex@example.test",
+      "org_uuid": null,
+      "state": "available",
+      "launchable": true,
+      "evaluated_model": null,
+      "headroom_percent": 53.75,
+      "reason": null,
+      "available_at": null,
+      "observed_at": "<masked>",
+      "next_probe_at": null,
+      "login_expires_at": null,
+      "auth_status": "ok",
+      "reset_credits": 0,
+      "credits_balance": null,
+      "on_credits": false,
+      "windows": [
+        {
+          "label": "5-hour limit",
+          "used_percent": 46.25,
+          "remaining_percent": 53.75,
+          "exhausted": false,
+          "resets_at": null,
+          "unavailable": null,
+          "stale_display": false
+        }
+      ],
+      "last_good_windows": [],
+      "known_exhausted": []
+    }
+  ]
 }
