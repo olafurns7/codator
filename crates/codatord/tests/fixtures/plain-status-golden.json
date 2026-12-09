@@ -1,0 +1,51 @@
+{
+  "accounts": [
+    {
+      "account": "work",
+      "auth_status": "ok",
+      "available_at": null,
+      "credits_balance": null,
+      "email": "codex@example.test",
+      "evaluated_model": null,
+      "headroom_percent": 53.75,
+      "known_exhausted": [],
+      "last_good_windows": [],
+      "launchable": true,
+      "login_expires_at": null,
+      "next_probe_at": null,
+      "observed_at": "<masked>",
+      "on_credits": false,
+      "org_uuid": null,
+      "provider": "codex",
+      "reason": null,
+      "reset_credits": 0,
+      "state": "available",
+      "windows": [
+        {
+          "exhausted": false,
+          "label": "5-hour limit",
+          "remaining_percent": 53.75,
+          "resets_at": null,
+          "stale_display": false,
+          "unavailable": null,
+          "used_percent": 46.25
+        }
+      ]
+    }
+  ],
+  "evaluated_model": null,
+  "generated_at": "<masked>",
+  "providers": [
+    {
+      "error": null,
+      "provider": "codex",
+      "status": "ok"
+    },
+    {
+      "error": null,
+      "provider": "claude",
+      "status": "no_accounts"
+    }
+  ],
+  "schema_version": 2
+}

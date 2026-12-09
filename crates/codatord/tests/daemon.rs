@@ -1355,3 +1355,66 @@ fn agy_cli_with_an_old_daemon_prints_agy_only_unavailable() {
     });
     assert_sentinels_unopened(&watch, &sentinel);
 }
+
+/// Plain `status` stdout with run-dependent timestamps masked.
+fn plain_status(fixture: &Fixture, cli: &Path, json: bool) -> String {
+    let mut command = fixture.cli(cli);
+    command.env("CODATOR_NO_SPAWN", "1").arg("status");
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert_code(&output, 0);
+    let text = String::from_utf8(output.stdout).unwrap();
+    if !json {
+        return text;
+    }
+    let mut report: Value = serde_json::from_str(&text).unwrap();
+    report["generated_at"] = "<masked>".into();
+    for row in report["accounts"].as_array_mut().unwrap() {
+        row["observed_at"] = "<masked>".into();
+    }
+    serde_json::to_string_pretty(&report).unwrap() + "\n"
+}
+
+#[test]
+fn agy_cli_plain_output_matches_the_182bf65_baseline() {
+    let fixture = Fixture::new();
+    // Without a reset time the Codex table has no age that changes between runs.
+    let codex = CODEX.replace(r#","resetsAt":4070908800"#, "");
+    write_executable(&fixture.path("bin/codex"), &codex);
+    fixture
+        .store
+        .ensure_account(Provider::Codex, "work")
+        .unwrap();
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plain-status-golden");
+    let (json, txt) = (golden.with_extension("json"), golden.with_extension("txt"));
+    if let Some(base) = std::env::var_os("CODATOR_GOLDEN_CLI") {
+        // Regenerate from a build of 182bf65; without a daemon it prints what its daemon prints.
+        fs::write(&json, plain_status(&fixture, Path::new(&base), true)).unwrap();
+        fs::write(&txt, plain_status(&fixture, Path::new(&base), false)).unwrap();
+        return;
+    }
+    let cli = cli_binary();
+    let (json, txt) = (
+        fs::read_to_string(json).unwrap(),
+        fs::read_to_string(txt).unwrap(),
+    );
+    let daemon = fixture.start();
+    assert_eq!(plain_status(&fixture, &cli, true), json);
+    assert_eq!(plain_status(&fixture, &cli, false), txt);
+    fixture.stop(daemon);
+    fixture.designate("poll");
+    let _daemon = fixture.start_logged();
+    fixture.wait_agy_reads(1);
+    assert_eq!(plain_status(&fixture, &cli, true), json);
+    let table = plain_status(&fixture, &cli, false);
+    let panel = table
+        .strip_prefix(&txt)
+        .unwrap_or_else(|| panic!("{table}"));
+    assert!(panel.starts_with("╭─ agy · observed") && panel.matches("╭─").count() == 1);
+    assert!(
+        panel.contains("● gemini") && panel.trim_end().ends_with('╯'),
+        "{panel}"
+    );
+}

@@ -102,7 +102,8 @@ codator login codex|claude NAME [-- native-login-options]
 codator codex  [--account NAME] [native arguments]
 codator claude [--account NAME] [native arguments]
 codator status [--json] [--refresh] [--model MODEL] [codex|claude]
-codator status --watch [codex|claude]
+codator status [--json] [--refresh] agy
+codator status --watch [codex|claude|agy]
 codator daemon status|stop
 codator snapshot export | import FILE [--hold SECONDS]
 codator doctor [codex|claude]
@@ -127,6 +128,14 @@ old interactive keys. Use Ctrl-C to exit. Watch runs ordinary status checks and
 cannot be combined with `--json`, `--refresh` or `--model`.
 
 `WatchSubscribe` IPC and the interactive TUI are unimplemented.
+
+`codator status agy` shows agy quota as percentages, read by `codatord` from the
+unmodified `agy usage --json`. It is read-only: Codator does not log in to agy,
+launch or rotate it, and never starts the daemon for it. Reading is off until
+`<store>/codatord-agy.json` designates it (`once` or `poll`, see
+[Provider contract v2](docs/provider-contract-v2.md) §9). Where it is designated,
+the plain `codator status` table also shows the saved agy panel; plain
+`status --json` is unchanged.
 
 ## How accounts are chosen
 
