@@ -1286,6 +1286,60 @@ fn agy_daemon_poll_restart_keeps_the_due_time_fence_and_hold() {
 }
 
 #[test]
+fn agy_daemon_poll_refresh_cut_short_keeps_its_fence_or_is_retried() {
+    for stop in [false, true] {
+        let fixture = Fixture::new();
+        fixture.designate("poll");
+        // One agy second as 50 ms: reads every 15 s, refreshes fenced for 3 s.
+        let daemon = fixture.start_scaled("50");
+        fixture.wait_agy_reading();
+        fs::write(fixture.path("agy-slow"), "").unwrap();
+        std::thread::scope(|scope| {
+            let refresh = scope.spawn(|| fixture.agy(AgyRead::Refresh));
+            fixture.wait_agy_reads(2);
+            if stop {
+                fixture.stop(daemon);
+            } else {
+                drop(daemon); // SIGKILL while agy runs
+            }
+            assert!(refresh.join().unwrap().is_none());
+        });
+        fs::remove_file(fixture.path("agy-slow")).unwrap();
+        let daemon = fixture.start_scaled("50");
+        if stop {
+            // A poll read cancelled by a stop is retried at the next start.
+            fixture.wait_agy_reads(3);
+        } else {
+            fixture.agy(AgyRead::Refresh).unwrap();
+            assert_eq!(
+                fixture.agy_reads().len(),
+                2,
+                "a refresh ran inside the fence"
+            );
+        }
+        fixture.stop(daemon);
+    }
+}
+
+#[test]
+fn agy_daemon_once_after_poll_still_has_its_one_read() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    let daemon = fixture.start_scaled("50");
+    fixture.wait_agy_reading();
+    fixture.stop(daemon);
+    fixture.designate("once");
+    let daemon = fixture.start();
+    fixture.agy(AgyRead::Read).unwrap();
+    assert_eq!(
+        fixture.agy_reads().len(),
+        2,
+        "a poll record spent the once read"
+    );
+    fixture.stop(daemon);
+}
+
+#[test]
 fn agy_daemon_once_counts_an_incomplete_or_unsaved_state_as_spent() {
     for broken in ["incomplete", "unsaved"] {
         let fixture = Fixture::new();
@@ -1324,7 +1378,15 @@ fn agy_daemon_reads_in_a_new_private_directory_or_not_at_all() {
     let fixture = Fixture::new();
     fixture.designate("poll");
     let daemon = fixture.start_logged();
-    fixture.wait_agy_reads(2);
+    // The fake logs its directory after the invocation: wait for both directory records.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fs::read_to_string(fixture.path("agy-cwd")).map_or(0, |cwd| cwd.lines().count()) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "two directory records never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let base = |daemon: &Running| {
         let work = fixture.address.socket.with_extension("agy");
         format!("{}-{}-", work.display(), daemon.0.id())

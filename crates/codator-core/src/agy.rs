@@ -310,9 +310,8 @@ impl Cache {
     /// Record a finished read; a cancelled read keeps only its diagnostic classes.
     pub fn record(&mut self, outcome: Outcome, check: AgyCheck, now: SystemTime) {
         self.agy_check = Some(check);
-        if outcome != Outcome::Cancelled {
-            self.read_at = Some(precise(now));
-        }
+        // A cancelled read leaves no read time, so `poll` retries it at the next start.
+        self.read_at = (outcome != Outcome::Cancelled).then(|| precise(now));
         let failure = match outcome {
             Outcome::Cancelled => return,
             Outcome::Usable(groups) => {

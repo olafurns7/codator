@@ -122,8 +122,13 @@ impl Agy {
         }) {
             None | Some((_, Ok(None))) => Cache::default(),
             Some((mode, Ok(Some(bytes)))) => match serde_json::from_slice::<Cache>(&bytes) {
-                // A saved `once` record always holds its attempt; one without it is incomplete.
-                Ok(cache) if mode == Mode::Once && cache.once_attempted_at.is_none() => {
+                // A saved `once` record always holds its attempt; one without it, and without
+                // the reading a `poll` record holds, is incomplete.
+                Ok(cache)
+                    if mode == Mode::Once
+                        && cache.once_attempted_at.is_none()
+                        && cache.agy_check.is_none() =>
+                {
                     spent(cache)
                 }
                 Ok(cache) => cache,
@@ -210,12 +215,14 @@ impl Agy {
                 let fenced = schedule
                     .refreshed
                     .is_some_and(|at| now < at + seconds(REFRESH_FENCE));
-                if !fenced {
-                    schedule.refreshed = Some(now);
-                    let at = agy::precise(SystemTime::now());
-                    self.cache.lock().unwrap().refreshed_at = Some(at);
+                if fenced {
+                    return false;
                 }
-                !fenced
+                schedule.refreshed = Some(now);
+                // The admission is on disk before agy starts, so a kill cannot reopen the fence.
+                let mut cache = self.cache.lock().unwrap();
+                cache.refreshed_at = Some(agy::precise(SystemTime::now()));
+                self.save(&cache)
             }
             _ => false,
         }
