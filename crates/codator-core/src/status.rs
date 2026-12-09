@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::agy::AgyCheck;
 use crate::quota::{ModelFamily, Quota};
 use crate::state::AuthStatus;
 
@@ -26,6 +27,9 @@ pub struct StatusReport {
     pub evaluated_model: Option<Label>,
     pub providers: Vec<StatusProvider>,
     pub accounts: Vec<StatusAccount>,
+    /// Diagnostic classes of the agy read, only in `status --json agy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_check: Option<AgyCheck>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,7 +42,7 @@ pub struct StatusProvider {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusAccount {
     #[serde(deserialize_with = "de_provider")]
     pub provider: Label,
@@ -108,7 +112,7 @@ pub struct StatusKnownExhausted {
 
 // Decoding maps the closed string sets of §8 back to their static values and rejects anything
 // else. Fields marked `#[serde(skip)]` are table-only and decode to their defaults.
-const PROVIDERS: &[&str] = &["codex", "claude"];
+const PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const PROVIDER_STATUSES: &[&str] = &["ok", "no_accounts", "unavailable"];
 const ACCOUNT_STATES: &[&str] = &["available", "exhausted", "ineligible", "unknown", "busy"];
 const AUTH_STATUSES: &[&str] = &["ok", "auth_expired", "auth_dead", "fate_unknown", "unknown"];
@@ -233,8 +237,10 @@ mod tests {
                 error: None,
             }],
             accounts: vec![account()],
+            agy_check: None,
         };
         let wire = serde_json::to_string(&report).unwrap();
+        assert!(!wire.contains("agy_check"));
         let back: StatusReport = serde_json::from_str(&wire).unwrap();
         assert_eq!(back, report);
         assert_eq!(serde_json::to_string(&back).unwrap(), wire);
@@ -248,5 +254,13 @@ mod tests {
         let mut value = serde_json::to_value(account()).unwrap();
         value["evaluated_model"] = "gpt".into();
         assert!(serde_json::from_value::<StatusAccount>(value).is_err());
+        let mut value = serde_json::to_value(account()).unwrap();
+        value["provider"] = "agy".into();
+        assert_eq!(
+            serde_json::from_value::<StatusAccount>(value)
+                .unwrap()
+                .provider,
+            "agy"
+        );
     }
 }

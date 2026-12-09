@@ -2,14 +2,20 @@
 
 use crate::account::Provider;
 use crate::cancel::Cancel;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fd::AsFd;
 use rustix::fs::{Access, access};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+pub const STDOUT_LIMIT: usize = 1 << 20;
+pub const STDERR_LIMIT: usize = 64 << 10;
 
 pub fn probe_command(path: &Path, args: &[OsString]) -> Command {
     let mut command = Command::new(path);
@@ -19,6 +25,109 @@ pub fn probe_command(path: &Path, args: &[OsString]) -> Command {
 
 pub fn kill_group(child: &Child) {
     let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+}
+
+/// The result of [`run_bounded`]; only `Exited` carries the streams.
+#[derive(Debug)]
+pub enum Bounded {
+    Exited {
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+    Overflow,
+    SpawnFailed,
+    Cancelled,
+}
+
+/// Run `command` in its own process group with null stdin, draining stdout (at most
+/// [`STDOUT_LIMIT`]) and stderr (at most [`STDERR_LIMIT`]) until it exits. On the deadline, an
+/// overflow or `cancel` the group is killed. The child is always reaped, but EOF is never awaited:
+/// a descendant that left the group may keep the pipes open.
+pub fn run_bounded(mut command: Command, timeout: Duration, cancel: &Cancel) -> Bounded {
+    let deadline = Instant::now() + timeout;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if cancel.is_cancelled() {
+        return Bounded::Cancelled;
+    }
+    let Ok(mut child) = command.spawn() else {
+        return Bounded::SpawnFailed;
+    };
+    let mut stdout = Stream::new(child.stdout.take(), STDOUT_LIMIT);
+    let mut stderr = Stream::new(child.stderr.take(), STDERR_LIMIT);
+    let result = loop {
+        if cancel.is_cancelled() {
+            break Bounded::Cancelled;
+        }
+        // Whatever the child wrote before it exited is in the pipes once `try_wait` sees it.
+        let exited = match child.try_wait() {
+            Ok(exited) => exited,
+            Err(_) => break Bounded::TimedOut,
+        };
+        if !stdout.drain() || !stderr.drain() {
+            break Bounded::Overflow;
+        }
+        if let Some(status) = exited {
+            break Bounded::Exited {
+                code: status.code(),
+                stdout: std::mem::take(&mut stdout.bytes),
+                stderr: std::mem::take(&mut stderr.bytes),
+            };
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break Bounded::TimedOut;
+        }
+        let mut fds: Vec<_> = (stdout.pipe.as_ref().map(AsFd::as_fd).into_iter())
+            .chain(stderr.pipe.as_ref().map(AsFd::as_fd))
+            .map(|pipe| PollFd::from_borrowed_fd(pipe, PollFlags::IN))
+            .collect();
+        let tick = remaining.min(Duration::from_millis(20)).try_into().ok();
+        let _ = poll(&mut fds, tick.as_ref());
+    };
+    kill_group(&child);
+    let _ = child.wait();
+    result
+}
+
+struct Stream<P> {
+    pipe: Option<P>,
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl<P: Read + AsFd> Stream<P> {
+    fn new(pipe: Option<P>, limit: usize) -> Self {
+        let pipe = pipe.filter(|pipe| rustix::io::ioctl_fionbio(pipe, true).is_ok());
+        Self {
+            pipe,
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    /// Read what is available now; false once more than `limit` bytes arrived.
+    fn drain(&mut self) -> bool {
+        let mut buffer = [0; 8192];
+        while let Some(pipe) = &mut self.pipe {
+            match pipe.read(&mut buffer) {
+                Ok(0) => self.pipe = None,
+                Ok(read) => self.bytes.extend_from_slice(&buffer[..read]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => self.pipe = None,
+            }
+            if self.bytes.len() > self.limit {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug)]
