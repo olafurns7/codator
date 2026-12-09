@@ -152,6 +152,43 @@ fn nonblocking_account_lock_and_cancelled_store_lock() {
 }
 
 #[test]
+fn lock_until_waits_for_release_and_stops_at_deadline_or_cancel() {
+    let home = tempdir();
+    let store = Store::new(home.path()).unwrap();
+    store.ensure_account(Provider::Codex, "work").unwrap();
+    let held = store.lock(Provider::Codex, "work").unwrap();
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(200);
+    assert!(matches!(
+        store.lock_until(Provider::Codex, "work", deadline, &Cancel::new()),
+        Err(LockError::Busy)
+    ));
+    assert!(started.elapsed() >= Duration::from_millis(200));
+
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let started = Instant::now();
+    let far = started + Duration::from_secs(10);
+    assert!(matches!(
+        store.lock_until(Provider::Codex, "work", far, &cancel),
+        Err(LockError::Busy)
+    ));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            held.release().unwrap();
+        });
+        store
+            .lock_until(Provider::Codex, "work", far, &Cancel::new())
+            .unwrap()
+            .release()
+            .unwrap();
+    });
+}
+
+#[test]
 fn state_is_atomic_private_and_forward_compatible() {
     let home = tempdir();
     let store = Store::new(home.path()).unwrap();

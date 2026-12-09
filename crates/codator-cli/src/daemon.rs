@@ -139,6 +139,11 @@ pub fn models(
         .collect()
 }
 
+/// A new connection to a running daemon, for a request repeated after a busy refusal.
+pub fn reconnect(address: &Address, cancel: &Cancel) -> Result<Client, Error> {
+    Client::connect(address, Instant::now() + CONNECT_TIMEOUT, cancel)
+}
+
 pub fn prepare(address: &Address, account: &str, cancel: &Cancel) -> Result<Reply, Error> {
     Client::connect(address, Instant::now() + CONNECT_TIMEOUT, cancel)?.request(
         &Request::PrepareLaunch {

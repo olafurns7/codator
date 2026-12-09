@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -126,6 +126,26 @@ impl Store {
             Ok(()) => Ok(AccountLock(file)),
             Err(Errno::WOULDBLOCK) => Err(LockError::Busy),
             Err(err) => Err(LockError::Other(format!("lock account: {err}"))),
+        }
+    }
+
+    /// [`Store::lock`], retrying a busy lock every 50 ms until `deadline` or cancellation. A
+    /// lock still busy then returns [`LockError::Busy`]; the caller checks cancellation.
+    pub fn lock_until(
+        &self,
+        provider: Provider,
+        name: &str,
+        deadline: Instant,
+        cancel: &Cancel,
+    ) -> Result<AccountLock, LockError> {
+        loop {
+            match self.lock(provider, name) {
+                Err(LockError::Busy) if !cancel.is_cancelled() && Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                result => return result,
+            }
         }
     }
 

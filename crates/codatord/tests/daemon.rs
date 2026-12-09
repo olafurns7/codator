@@ -719,6 +719,124 @@ fn prepare_launch_skips_the_lock_only_when_refresh_is_disabled() {
     );
 }
 
+/// Runs `command` and calls `release` once its stderr shows `notice`, so the account is
+/// released only after the launch started waiting for it. Returns the output and stderr.
+fn release_when_waiting(
+    command: &mut Command,
+    notice: &str,
+    release: impl FnOnce(),
+) -> (Output, String) {
+    use std::io::{BufRead, BufReader};
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut release = Some(release);
+    let (mut seen, mut line) = (String::new(), String::new());
+    while stderr.read_line(&mut line).unwrap() > 0 {
+        if line.contains(notice)
+            && let Some(release) = release.take()
+        {
+            release();
+        }
+        seen.push_str(&line);
+        line.clear();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(release.is_none(), "the launch never waited: {seen}");
+    (output, seen)
+}
+
+#[test]
+fn daemon_launch_repeats_select_while_the_account_is_busy() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let account = fixture.enroll(Provider::Codex);
+    let daemon = fixture.start();
+    for (args, notice) in [
+        (
+            &["codex", "--account", "work", "exec"][..],
+            "codator: waiting for codex account work (busy)",
+        ),
+        (
+            &["codex", "exec"],
+            "codator: waiting for a busy codex account",
+        ),
+    ] {
+        let _ = fs::remove_file(account.native_dir.join("argv"));
+        let lock = fixture.store.lock(Provider::Codex, "work").unwrap();
+        let (output, _) = release_when_waiting(
+            fixture
+                .cli(&cli)
+                .args(args)
+                .env("CODATOR_TEST_LOCK_WAIT_MS", "10000"),
+            notice,
+            || lock.release().unwrap(),
+        );
+        assert_code(&output, 42);
+        assert_eq!(
+            fs::read_to_string(account.native_dir.join("argv")).unwrap(),
+            "exec\n"
+        );
+        // The fresh Select after the wait probed the account in the daemon.
+        assert_eq!(probe_parents(&account).last(), Some(&daemon.0.id()));
+    }
+
+    // A lock held past the wait refuses with the daemon's message.
+    let lock = fixture.store.lock(Provider::Codex, "work").unwrap();
+    for (args, message) in [
+        (
+            &["codex", "exec"][..],
+            "no eligible codex accounts (work: busy)",
+        ),
+        (&["codex", "--account", "work", "exec"], "account is busy"),
+    ] {
+        let started = Instant::now();
+        let output = fixture
+            .cli(&cli)
+            .args(args)
+            .env("CODATOR_TEST_LOCK_WAIT_MS", "300")
+            .output()
+            .unwrap();
+        assert_code(&output, 1);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+    }
+    lock.release().unwrap();
+}
+
+#[test]
+fn daemon_launch_refuses_an_account_made_ineligible_while_busy() {
+    let cli = cli_binary();
+    let fixture = Fixture::new();
+    let account = fixture.enroll(Provider::Codex);
+    let _daemon = fixture.start();
+    let lock = fixture.store.lock(Provider::Codex, "work").unwrap();
+    let (output, stderr) = release_when_waiting(
+        fixture
+            .cli(&cli)
+            .args(["codex", "exec"])
+            .env("CODATOR_TEST_LOCK_WAIT_MS", "10000"),
+        "codator: waiting for a busy codex account",
+        || {
+            // The holder leaves the account on a plan that is not a subscription.
+            fs::remove_file(fixture.path("bin/codex")).unwrap();
+            write_executable(
+                &fixture.path("bin/codex"),
+                &CODEX.replace(r#""planType":"plus""#, r#""planType":"free""#),
+            );
+            lock.release().unwrap();
+        },
+    );
+    assert_code(&output, 1);
+    assert!(
+        stderr.contains("codator: no eligible codex accounts (work: usage unknown)"),
+        "{stderr}"
+    );
+    assert!(!account.native_dir.join("argv").exists());
+}
+
 fn benchmark(name: &str, samples: usize, mut run: impl FnMut()) {
     let mut metrics: Vec<_> = (0..samples)
         .map(|_| {

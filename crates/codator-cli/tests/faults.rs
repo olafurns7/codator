@@ -542,13 +542,18 @@ fn busy_accounts_are_visible_and_skipped_without_a_probe() {
     let fix = Fixture::new();
     let account = fix.account(Provider::Codex, "work");
     let lock = fix.store.lock(Provider::Codex, "work").unwrap();
-    let output = fix.command(&["codex", "exec"]).output().unwrap();
+    let output = fix
+        .command(&["codex", "exec"])
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "0")
+        .output()
+        .unwrap();
     assert_code(&output, 1);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("no eligible codex accounts (work: busy)")
     );
     let output = fix
         .command(&["codex", "--account", "work", "exec"])
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "0")
         .output()
         .unwrap();
     assert_code(&output, 1);
@@ -561,11 +566,92 @@ fn busy_accounts_are_visible_and_skipped_without_a_probe() {
     assert!(row["available_at"].is_null());
     assert!(!account.native_dir.join(".probe-count").exists());
     let other = fix.account(Provider::Codex, "other");
-    assert_code(&fix.command(&["codex", "exec"]).output().unwrap(), 0);
+    // A free account is taken at once; the busy one is not waited for.
+    let started = Instant::now();
+    let output = fix
+        .command(&["codex", "exec"])
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "5000")
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("waiting"));
     assert!(
         fix.captured("env")
             .contains(&format!("CODEX_HOME={}\n", other.native_dir.display()))
     );
+    lock.release().unwrap();
+}
+
+/// Runs `command` and calls `release` once its stderr shows `notice`, so the account is
+/// released only after the launch started waiting for it. Returns the output and stderr.
+fn release_when_waiting(
+    command: &mut Command,
+    notice: &str,
+    release: impl FnOnce(),
+) -> (Output, String) {
+    use std::io::{BufRead, BufReader};
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut release = Some(release);
+    let (mut seen, mut line) = (String::new(), String::new());
+    while stderr.read_line(&mut line).unwrap() > 0 {
+        if line.contains(notice)
+            && let Some(release) = release.take()
+        {
+            release();
+        }
+        seen.push_str(&line);
+        line.clear();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(release.is_none(), "the launch never waited: {seen}");
+    (output, seen)
+}
+
+#[test]
+fn launches_wait_a_bounded_time_for_a_busy_account() {
+    let fix = Fixture::new();
+    fix.account(Provider::Codex, "work");
+    for (args, notice) in [
+        (
+            &["codex", "--account", "work", "exec"][..],
+            "codator: waiting for codex account work (busy)",
+        ),
+        (
+            &["codex", "exec"],
+            "codator: waiting for a busy codex account",
+        ),
+    ] {
+        let lock = fix.store.lock(Provider::Codex, "work").unwrap();
+        let (output, stderr) = release_when_waiting(
+            fix.command(args).env("CODATOR_TEST_LOCK_WAIT_MS", "10000"),
+            notice,
+            || lock.release().unwrap(),
+        );
+        assert_code(&output, 0);
+        assert!(stderr.contains("using codex account work"), "{stderr}");
+    }
+
+    // A lock held past the wait still refuses, with today's message.
+    let lock = fix.store.lock(Provider::Codex, "work").unwrap();
+    for (args, message) in [
+        (
+            &["codex", "exec"][..],
+            "no eligible codex accounts (work: busy)",
+        ),
+        (&["codex", "--account", "work", "exec"], "account is busy"),
+    ] {
+        let started = Instant::now();
+        let output = fix
+            .command(args)
+            .env("CODATOR_TEST_LOCK_WAIT_MS", "300")
+            .output()
+            .unwrap();
+        assert_code(&output, 1);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
     lock.release().unwrap();
 }
 
@@ -1261,7 +1347,11 @@ fn share_config_before_account_lock_and_exec() {
     write_private(&profile, r#"{"model":"opus","profile":true}"#);
     let launch = ["claude", "--account", "work", "--model", "sonnet"];
     let lock = fix.store.lock(Provider::Claude, "work").unwrap();
-    let output = fix.command(&launch).output().unwrap();
+    let output = fix
+        .command(&launch)
+        .env("CODATOR_TEST_LOCK_WAIT_MS", "0")
+        .output()
+        .unwrap();
     assert_code(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("account is busy"));
     assert_eq!(fs::read_link(&profile).unwrap(), shared);

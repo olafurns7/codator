@@ -278,3 +278,52 @@ fn a_lost_proactive_token_reply_prevents_native_exec() {
         daemon.wait();
     });
 }
+
+#[test]
+fn an_explicit_launch_waits_when_prepare_finds_the_account_busy() {
+    use rustix::fs::{FlockOperation, flock};
+
+    let cli = cli_binary();
+    let http = FakeHttp::new(false);
+    let fixture = Fixture::new();
+    let account = enroll(&fixture, 4_070_908_800_000);
+    write_private(
+        &fixture.store.root().join("codatord.json"),
+        &json!({"claude_refresh":["work"]}),
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| http.serve());
+        let _stop = StopOnDrop(&http.stop);
+        let mut daemon = start(&fixture, &http);
+        let (send, held) = std::sync::mpsc::channel();
+        let (http, lock) = (&http, account.account_dir.join(".lock"));
+        scope.spawn(move || {
+            // The daemon holds the account lock while its Select probe waits on /usage. Queue
+            // behind it, so the lock passes to this thread as Select ends and PrepareLaunch
+            // finds it busy.
+            while http.usage.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock)
+                .unwrap();
+            flock(&file, FlockOperation::LockExclusive).unwrap();
+            send.send(file).unwrap();
+        });
+        let (output, _) = release_when_waiting(
+            fixture
+                .cli(&cli)
+                .args(["claude", "--account", "work", "--model", "sonnet", "launch"])
+                .env("CODATOR_TEST_LOCK_WAIT_MS", "10000"),
+            "codator: waiting for claude account work (busy)",
+            || drop(held.recv().unwrap()),
+        );
+        assert_code(&output, 42);
+        assert!(account.native_dir.join("argv").exists());
+        assert_unlocked(&fixture, &account);
+        assert!(matches!(fixture.call(&Request::Stop).unwrap(), Reply::Ok));
+        daemon.wait();
+    });
+}
