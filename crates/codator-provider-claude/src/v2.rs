@@ -7,6 +7,7 @@ mod refresh;
 
 pub(crate) use direct::DirectState;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -202,7 +203,8 @@ pub fn observe_with_native(
     {
         return imported;
     }
-    let credentials_expired = disk.as_ref().is_none_or(|disk| !disk.has_live_access(now));
+    let sign_in = SignIn::of(disk.as_ref(), now);
+    let credentials_expired = sign_in != SignIn::Live;
     let can_use_native = native.is_some() && !policy.refresh_enabled;
     let before_expiry = probe.direct.access_until;
     probe.direct.sync_access(&file, disk.as_ref());
@@ -253,7 +255,8 @@ pub fn observe_with_native(
             }
         }
         let expired = credentials_expired && !(can_use_native && probe.direct.native_snapshot);
-        return direct_result(account, &file, &probe, now, model, expired);
+        let sign_in = if expired { sign_in } else { SignIn::Live };
+        return direct_result(account, &file, &probe, now, model, sign_in, None);
     }
 
     let mut previous = probe.clone();
@@ -279,6 +282,7 @@ pub fn observe_with_native(
         refresh_enabled: policy.refresh_enabled,
         now,
         started,
+        deferred: Cell::new(None),
     };
     let reading = observation.usage(&mut file, &mut probe, disk);
     let completed = now + started.elapsed();
@@ -303,7 +307,9 @@ pub fn observe_with_native(
                     .direct
                     .access_until
                     .is_none_or(|until| until.0 <= completed);
-            return direct_result(account, &file, &probe, completed, model, expired);
+            let sign_in = if expired { sign_in } else { SignIn::Live };
+            let deferred = observation.deferred.get();
+            return direct_result(account, &file, &probe, completed, model, sign_in, deferred);
         }
         Err(NativeProbeError::Failed(error)) => Err(error),
         Err(NativeProbeError::Cancelled) => return cancelled(model),
@@ -313,21 +319,55 @@ pub fn observe_with_native(
     )
 }
 
+/// The stored native sign-in when observation found the access token unusable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignIn {
+    Live,
+    /// The access token expired but the refresh token is still valid: the next launch or
+    /// status check renews the access token.
+    Renewable,
+    /// No valid refresh token is left: only a new sign-in helps.
+    Expired,
+    Missing,
+}
+
+impl SignIn {
+    fn of(disk: Option<&Credentials>, now: SystemTime) -> Self {
+        match disk {
+            Some(disk) if disk.has_live_access(now) => Self::Live,
+            Some(disk) if disk.has_live_refresh(now) => Self::Renewable,
+            Some(disk) if disk.access().is_some() || disk.refresh().is_some() => Self::Expired,
+            _ => Self::Missing,
+        }
+    }
+}
+
 fn direct_result(
     account: &Account,
     file: &StateV2,
     probe: &ProbeState,
     now: SystemTime,
     model: Option<ModelFamily>,
-    credentials_expired: bool,
+    sign_in: SignIn,
+    deferred: Option<&str>,
 ) -> ProbeOutcome {
     let mut outcome = result(account, file, probe, now, model, false);
-    if credentials_expired {
-        hide_unverified(
-            &mut outcome,
-            "Claude access token is unavailable or expired",
-        );
-    }
+    let reason = match sign_in {
+        SignIn::Live => return outcome,
+        SignIn::Renewable => {
+            let renews = "Claude sign-in is valid; the access token renews at the next launch or status check";
+            match deferred {
+                Some(cause) => format!("{renews}; usage check skipped: {cause}"),
+                None => renews.into(),
+            }
+        }
+        SignIn::Expired => format!(
+            "Claude sign-in expired; sign in again: codator login claude {}",
+            account.name
+        ),
+        SignIn::Missing => "Claude is not signed in on this account".into(),
+    };
+    hide_unverified(&mut outcome, &reason);
     outcome
 }
 

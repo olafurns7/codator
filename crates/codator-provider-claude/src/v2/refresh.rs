@@ -67,12 +67,22 @@ impl Credentials {
         token(&self.oauth()["accessToken"])
     }
 
-    fn refresh(&self) -> Option<&str> {
+    pub(super) fn refresh(&self) -> Option<&str> {
         token(&self.oauth()["refreshToken"])
     }
 
     pub(super) fn has_live_access(&self, now: SystemTime) -> bool {
         self.access().is_some() && self.expires().is_some_and(|at| at > now)
+    }
+
+    /// A refresh token is stored and its recorded expiry, when there is one, has not passed.
+    pub(super) fn has_live_refresh(&self, now: SystemTime) -> bool {
+        self.refresh().is_some()
+            && self.oauth()["refreshTokenExpiresAt"]
+                .as_f64()
+                .filter(|millis| *millis >= 1.0)
+                .and_then(|millis| expiry(millis as u64))
+                .is_none_or(|at| at > now)
     }
 
     pub(super) fn access_fp(&self) -> Option<String> {

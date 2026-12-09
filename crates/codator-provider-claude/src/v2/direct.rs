@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -156,6 +157,8 @@ pub(super) struct Observation<'a> {
     pub(super) refresh_enabled: bool,
     pub(super) now: SystemTime,
     pub(super) started: Instant,
+    /// Why the native usage check was skipped, when it was.
+    pub(super) deferred: Cell<Option<&'static str>>,
 }
 
 impl Observation<'_> {
@@ -373,12 +376,25 @@ impl Observation<'_> {
         probe: &mut ProbeState,
     ) -> Option<Result<Reading, NativeProbeError>> {
         let profile = self.refresh.native.path();
-        let binary = self.native.filter(|binary| binary.is_absolute())?;
-        if has_spent_guard(file)
-            || self.refresh.cancel.is_cancelled()
-            || fresh_refresh_lock(profile)
-            || live_owner(profile)
-        {
+        let Some(binary) = self.native.filter(|binary| binary.is_absolute()) else {
+            self.deferred.set(Some("native claude was not found"));
+            return None;
+        };
+        // A live owner of this login is skipped only when Codator is its single refresh
+        // writer. In the read-only stage the probe is just another native session.
+        let deferred = if has_spent_guard(file) {
+            Some("a token renewal is not yet confirmed")
+        } else if self.refresh.cancel.is_cancelled() {
+            Some("cancelled")
+        } else if fresh_refresh_lock(profile) {
+            Some("another Claude process is renewing the token")
+        } else if self.refresh_enabled && live_owner(profile) {
+            Some("a process is using this profile")
+        } else {
+            None
+        };
+        if deferred.is_some() {
+            self.deferred.set(deferred);
             return None;
         }
         Some(

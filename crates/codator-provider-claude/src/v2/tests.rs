@@ -785,6 +785,148 @@ fn same_uid_live_config_owner_suppresses_prelaunch_rotation() {
     assert_eq!(http.posts(), 0);
 }
 
+// live_owner reads /proc, so only Linux can show a live owner.
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_native_probe_runs_beside_a_live_config_owner() {
+    let fixture = Fixture::new();
+    fixture.credentials(ACCESS, REFRESH, 0);
+    let program = fixture._root.path().join("claude-fixture");
+    let payload = fixtures::complete(20.0, 25.0);
+    executable(
+        &program,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+printf 'spawn\n' >> spawned
+IFS= read -r line
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"init-1"}}}}'
+IFS= read -r line
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"usage-1","response":{payload}}}}}'
+"#
+        ),
+    );
+    // A leftover helper that inherited the profile's CLAUDE_CONFIG_DIR (COD-9).
+    let mut holder = Command::new("/bin/sleep")
+        .arg("30")
+        .env_clear()
+        .env("CLAUDE_CONFIG_DIR", &fixture.account.native_dir)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !super::refresh::live_owner(&fixture.account.native_dir) {
+        assert!(
+            Instant::now() < deadline,
+            "the holder never became a live owner"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let state = fixture.store.state_io();
+    let http = Mock::default();
+    let outcome = observe_native(&fixture, &state, &http, READ_ONLY, &program, 0);
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(outcome.quota.eligible, "{outcome:?}");
+    assert!(fixture.account.native_dir.join("spawned").exists());
+    assert_eq!(http.posts(), 0);
+}
+
+/// Verifies the account, then observes again two hours later with the credentials `edit`
+/// left on disk and no native `claude`.
+fn expired_reason(edit: impl FnOnce(&Fixture)) -> (String, Option<String>, bool) {
+    let fixture = Fixture::new();
+    let state = fixture.store.state_io();
+    let http = Mock::new(
+        [reply(
+            200,
+            fixtures::complete(10.0, 20.0)["rate_limits"].clone(),
+        )],
+        [],
+    );
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    edit(&fixture);
+    let outcome = fixture.observe(&state, &http, READ_ONLY, 7200, false);
+    assert_eq!(http.posts(), 0);
+    let explicit = can_launch_explicit(&outcome.quota);
+    (outcome.quota.reason, outcome.details.unavailable, explicit)
+}
+
+fn set_oauth(fixture: &Fixture, field: &str, value: Value) {
+    let mut disk = fixture.disk();
+    disk["claudeAiOauth"][field] = value;
+    write(&fixture.path(), disk.to_string(), 0o600);
+}
+
+#[test]
+fn expired_access_wording_follows_the_stored_sign_in() {
+    const RENEWS: &str = "Claude sign-in is valid; the access token renews at the next launch or status check; usage check skipped: native claude was not found";
+    let in_a_day = timestamp::unix_millis(fixtures::now() + Duration::from_secs(86_400));
+    let before_the_check = timestamp::unix_millis(fixtures::now() + Duration::from_secs(3_600));
+    for (label, edit, expected) in [
+        (
+            "refresh token, no recorded expiry",
+            Box::new(|_: &Fixture| {}) as Box<dyn FnOnce(&Fixture)>,
+            RENEWS.to_owned(),
+        ),
+        (
+            "refresh token valid for a day",
+            Box::new(move |fixture: &Fixture| {
+                set_oauth(fixture, "refreshTokenExpiresAt", json!(in_a_day));
+            }),
+            RENEWS.to_owned(),
+        ),
+        (
+            "refresh token expired",
+            Box::new(move |fixture: &Fixture| {
+                set_oauth(fixture, "refreshTokenExpiresAt", json!(before_the_check));
+            }),
+            "Claude sign-in expired; sign in again: codator login claude work".to_owned(),
+        ),
+        (
+            "refresh token missing",
+            Box::new(|fixture: &Fixture| set_oauth(fixture, "refreshToken", Value::Null)),
+            "Claude sign-in expired; sign in again: codator login claude work".to_owned(),
+        ),
+        (
+            "no credentials",
+            Box::new(|fixture: &Fixture| fs::remove_file(fixture.path()).unwrap()),
+            "Claude is not signed in on this account".to_owned(),
+        ),
+    ] {
+        let (reason, unavailable, explicit) = expired_reason(edit);
+        assert_eq!(reason, expected, "{label}");
+        assert_eq!(unavailable.as_deref(), Some(expected.as_str()), "{label}");
+        // Selection is unchanged: an unverified account is not launched.
+        assert!(!explicit, "{label}");
+    }
+}
+
+#[test]
+fn expired_access_inside_the_probe_fence_has_no_cause() {
+    let fixture = Fixture::new();
+    fixture.credentials(ACCESS, REFRESH, 30);
+    let state = fixture.store.state_io();
+    let http = Mock::new(
+        [reply(
+            200,
+            fixtures::complete(10.0, 20.0)["rate_limits"].clone(),
+        )],
+        [],
+    );
+    fixture.observe(&state, &http, READ_ONLY, 0, false);
+    let outcome = fixture.observe(&state, &http, READ_ONLY, 60, false);
+    assert_eq!(http.gets("/usage"), 1);
+    assert_eq!(
+        outcome.quota.reason,
+        "Claude sign-in is valid; the access token renews at the next launch or status check"
+    );
+}
+
 #[test]
 fn fallback_filters_caller_env_and_grants_grace_only_for_a_fresh_lock() {
     for fresh in [true, false] {

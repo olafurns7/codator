@@ -137,6 +137,11 @@ previously verified subscription may be selected explicitly with `--account`
 during a probe outage if it has no applicable auth or quota denial. An exhausted
 Codex account with usable credits stays eligible with zero headroom.
 
+A Claude row saying the sign-in is valid and the access token renews at the
+next launch or status check is normal for an idle account: the stored sign-in
+renews it, even while another process uses the profile. "Sign in again" or "not
+signed in" means the account needs `codator login claude NAME`.
+
 Claude evaluates the requested model or the account's default and applies all
 model windows if it cannot resolve the model. The CLI caches usable Claude
 usage for five minutes. Codex probes quota on demand.

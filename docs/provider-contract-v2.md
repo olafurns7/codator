@@ -186,7 +186,10 @@ state file (§6).
   failed or rate-limited profile request cannot keep the previous identity's allowance launchable. Incomplete evidence stays `unknown` and never grants eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
   an expired access token follows §6 and the native fallback handles non-auth direct failures. With
   refresh disabled, an expired access token uses the Phase 1 probe when the caller supplied a native
-  path, and otherwise yields `unknown`. A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,
+  path, even while another process uses the same profile, and otherwise yields `unknown`; the reason says
+  the sign-in is valid and the token renews at the next launch or status check only while a refresh
+  token is stored and its `refreshTokenExpiresAt` has not passed, and asks for a new sign-in otherwise.
+  A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,
   `auth_dead`) blocks either native fallback.
 
 ### Retry and freshness
