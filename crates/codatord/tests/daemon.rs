@@ -1372,6 +1372,39 @@ fn agy_daemon_poll_retries_a_verify_refresh_cancelled_by_a_stop() {
 }
 
 #[test]
+fn agy_daemon_poll_keeps_a_verify_hold_whose_read_time_is_missing() {
+    let fixture = Fixture::new();
+    fixture.designate("poll");
+    fs::write(fixture.path("agy-code"), "1").unwrap();
+    fs::write(fixture.path("agy-stderr"), "Verify your account").unwrap();
+    let daemon = fixture.start_logged();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.agy(AgyRead::Cached).unwrap().accounts[0]
+        .reason
+        .as_deref()
+        != Some("agy asks to verify the account")
+    {
+        assert!(Instant::now() < deadline, "no verify reading");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fixture.stop(daemon);
+    let state = fixture.store.root().join("codatord-agy-state.json");
+    let mut record: Value = serde_json::from_str(&fixture.agy_state()).unwrap();
+    record.as_object_mut().unwrap().remove("read_at");
+    fs::remove_file(&state).unwrap();
+    write_private(&state, &record);
+    // One agy second as 5 ms: a read would be due within 1.5 s without the hold.
+    let daemon = fixture.start_logged();
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(
+        fixture.agy_reads().len(),
+        1,
+        "a missing read time lifted the hold"
+    );
+    fixture.stop(daemon);
+}
+
+#[test]
 fn agy_daemon_refresh_whose_admission_cannot_be_saved_neither_runs_nor_fences() {
     let fixture = Fixture::new();
     fixture.designate("poll");

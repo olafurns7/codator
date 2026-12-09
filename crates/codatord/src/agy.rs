@@ -70,11 +70,13 @@ impl Schedule {
             let at = at.as_deref().and_then(agy::parse_time)?;
             Some(SystemTime::now().duration_since(at).unwrap_or_default())
         };
+        let cancelled = (cache.agy_check.as_ref()).is_some_and(|check| check.exit == "cancelled");
         let next = match ago(&cache.read_at) {
-            // Never read, or the last read was cancelled (plan 2.6): read at start, even in a hold.
-            None => Some(now),
-            Some(_) if cache.verify() => None,
+            // The last read was cancelled (plan 2.6): read at start, even in a hold.
+            _ if cancelled => Some(now),
+            _ if cache.verify() => None,
             Some(ago) => Some(now + seconds(POLL_EVERY).saturating_sub(ago)),
+            None => Some(now),
         };
         let refreshed = ago(&cache.refreshed_at).and_then(|ago| now.checked_sub(ago));
         Self { next, refreshed }
