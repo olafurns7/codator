@@ -767,22 +767,173 @@ fn config_lock_is_released_before_profile_request() {
     assert_eq!(http.gets("/profile"), 1);
 }
 
+/// A same-UID process carrying the profile's CLAUDE_CONFIG_DIR, killed on drop: the native CLI
+/// (executed as `claude`) or a helper that merely inherited the variable.
+struct ConfigHolder(std::process::Child);
+
+impl ConfigHolder {
+    fn spawn(fixture: &Fixture, native_cli: bool) -> Self {
+        let program = if native_cli {
+            let bin = fixture._root.path().join("owner-bin");
+            fs::create_dir_all(&bin).unwrap();
+            let link = bin.join("claude");
+            if !link.exists() {
+                std::os::unix::fs::symlink("/bin/sleep", &link).unwrap();
+            }
+            link
+        } else {
+            PathBuf::from("/bin/sleep")
+        };
+        // `spawn` returns after exec, so the command name is already set.
+        Self(
+            Command::new(program)
+                .arg("30")
+                .env_clear()
+                .env("CLAUDE_CONFIG_DIR", &fixture.account.native_dir)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for ConfigHolder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
-fn same_uid_live_config_owner_suppresses_prelaunch_rotation() {
+fn only_a_live_native_cli_suppresses_prelaunch_rotation() {
+    for native_cli in [true, false] {
+        let fixture = Fixture::new();
+        fixture.credentials(ACCESS, REFRESH, 90);
+        let _holder = ConfigHolder::spawn(&fixture, native_cli);
+        let http = Mock::new([], [issued(None)]);
+        fixture.prepare(&fixture.store.state_io(), &http).unwrap();
+        // A helper that only inherited CLAUDE_CONFIG_DIR does not own the login.
+        let expected = usize::from(!native_cli);
+        assert_eq!(http.posts(), expected, "native_cli={native_cli}");
+    }
+}
+
+fn usage_script(fixture: &Fixture) -> PathBuf {
+    let program = fixture._root.path().join("claude-fixture");
+    let payload = fixtures::complete(20.0, 25.0);
+    executable(
+        &program,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+printf 'spawn\n' >> spawned
+IFS= read -r line
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"init-1"}}}}'
+IFS= read -r line
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"usage-1","response":{payload}}}}}'
+"#
+        ),
+    );
+    program
+}
+
+#[test]
+fn read_only_native_probe_runs_beside_a_live_native_cli() {
     let fixture = Fixture::new();
-    fixture.credentials(ACCESS, REFRESH, 90);
-    let mut child = Command::new("/bin/sleep")
-        .arg("30")
-        .env_clear()
-        .env("CLAUDE_CONFIG_DIR", &fixture.account.native_dir)
-        .spawn()
-        .unwrap();
+    fixture.credentials(ACCESS, REFRESH, 0);
+    let program = usage_script(&fixture);
+    let _holder = ConfigHolder::spawn(&fixture, true);
+    let state = fixture.store.state_io();
     let http = Mock::default();
-    let result = fixture.prepare(&fixture.store.state_io(), &http);
-    child.kill().unwrap();
-    child.wait().unwrap();
-    result.unwrap();
+    let outcome = observe_native(&fixture, &state, &http, READ_ONLY, &program, 0);
+    assert!(outcome.quota.eligible, "{outcome:?}");
+    assert!(fixture.account.native_dir.join("spawned").exists());
     assert_eq!(http.posts(), 0);
+}
+
+#[test]
+fn refresh_enabled_keeps_skipping_a_live_native_cli() {
+    let fixture = Fixture::new();
+    fixture.credentials(ACCESS, REFRESH, 0);
+    let program = usage_script(&fixture);
+    let _holder = ConfigHolder::spawn(&fixture, true);
+    let state = fixture.store.state_io();
+    let http = Mock::default();
+    let outcome = observe_native(&fixture, &state, &http, ENABLED, &program, 0);
+    assert!(!fixture.account.native_dir.join("spawned").exists());
+    assert_eq!(http.posts(), 0);
+    assert!(!can_launch_explicit(&outcome.quota), "{outcome:?}");
+    assert_eq!(
+        outcome.quota.reason,
+        "Claude access token is unavailable or expired"
+    );
+}
+
+#[test]
+fn read_only_expired_token_stays_explicitly_launchable() {
+    let fixture = Fixture::new();
+    let state = fixture.store.state_io();
+    let http = Mock::new(
+        [reply(
+            200,
+            fixtures::complete(10.0, 20.0)["rate_limits"].clone(),
+        )],
+        [],
+    );
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    // Hours later the access token has expired and no native path is known: the sign-in
+    // still renews it when a session starts, so only automatic selection skips the account.
+    let expired = fixture.observe(&state, &http, READ_ONLY, 7200, false);
+    assert!(can_launch_explicit(&expired.quota), "{expired:?}");
+    assert!(!expired.quota.known && !expired.quota.eligible);
+    assert_eq!(expired.quota.reason, TOKEN_EXPIRED);
+    assert_eq!(expired.details.unavailable.as_deref(), Some(TOKEN_EXPIRED));
+    assert_eq!(http.gets("/usage"), 1);
+    assert_eq!(http.posts(), 0);
+}
+
+#[test]
+fn read_only_expired_token_keeps_known_exhaustion() {
+    let fixture = Fixture::new();
+    let state = fixture.store.state_io();
+    let http = Mock::new(
+        [reply(
+            200,
+            fixtures::complete(100.0, 20.0)["rate_limits"].clone(),
+        )],
+        [],
+    );
+    let exhausted = fixture.observe(&state, &http, READ_ONLY, 0, false);
+    assert!(exhausted.quota.known && !exhausted.quota.eligible);
+    let expired = fixture.observe(&state, &http, READ_ONLY, 7200, false);
+    assert!(!can_launch_explicit(&expired.quota), "{expired:?}");
+}
+
+#[test]
+fn read_only_missing_credentials_say_not_signed_in() {
+    let fixture = Fixture::new();
+    let state = fixture.store.state_io();
+    let http = Mock::new(
+        [reply(
+            200,
+            fixtures::complete(10.0, 20.0)["rate_limits"].clone(),
+        )],
+        [],
+    );
+    assert!(
+        fixture
+            .observe(&state, &http, READ_ONLY, 0, false)
+            .quota
+            .eligible
+    );
+    fs::remove_file(fixture.path()).unwrap();
+    let missing = fixture.observe(&state, &http, READ_ONLY, 7200, false);
+    assert_eq!(missing.quota.reason, NOT_SIGNED_IN);
+    assert!(!can_launch_explicit(&missing.quota), "{missing:?}");
 }
 
 #[test]

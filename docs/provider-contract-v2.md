@@ -186,7 +186,10 @@ state file (§6).
   failed or rate-limited profile request cannot keep the previous identity's allowance launchable. Incomplete evidence stays `unknown` and never grants eligibility. Parity with the native parser is shown with golden fixtures first. With refresh enabled,
   an expired access token follows §6 and the native fallback handles non-auth direct failures. With
   refresh disabled, an expired access token uses the Phase 1 probe when the caller supplied a native
-  path, and otherwise yields `unknown`. A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,
+  path, even while a native session uses the same login, and otherwise yields `unknown`. That `unknown`
+  keeps a previously verified subscription explicitly launchable when the last observation had no auth
+  denial or known exhaustion, because the native CLI renews the token when a session starts; automatic
+  selection still skips it. A spent-generation guard (`pending_refresh_fp`, `fate_unknown`,
   `auth_dead`) blocks either native fallback.
 
 ### Retry and freshness
@@ -255,8 +258,10 @@ The refresh coordinator is the only Codator code that writes `.credentials.json`
 
 1. Enter on a `401` from the direct usage call (recording `rejected_access_fp`), when observation finds
    the access token expired or its expiry unavailable, or at launch when the token expires within 10
-   minutes. Skip when another live Claude process on this host owns the login. A credential bound to a
-   different OAuth client ID remains native-owned.
+   minutes. Skip when a live native Claude CLI on this host owns the login: a same-UID process named
+   `claude` (command name or executable file name) with this `CLAUDE_CONFIG_DIR`. Helpers that only
+   inherited the variable do not own it. A credential bound to a different OAuth client ID remains
+   native-owned.
 2. Native interoperation was **verified statically against 2.1.337**. Take the account `.lock`
    (non-blocking), single-flight, then `<native>/.oauth_refresh.lock` and `<realpath(native)>.lock` in
    that order. The latter is the legacy refresh lock. Both are stale after 60 s and updated every 5 s.

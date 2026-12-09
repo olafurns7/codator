@@ -374,10 +374,12 @@ impl Observation<'_> {
     ) -> Option<Result<Reading, NativeProbeError>> {
         let profile = self.refresh.native.path();
         let binary = self.native.filter(|binary| binary.is_absolute())?;
+        // A running native CLI on this login is skipped only when Codator is its single
+        // refresh writer. In the read-only stage the probe is just another native session.
         if has_spent_guard(file)
             || self.refresh.cancel.is_cancelled()
             || fresh_refresh_lock(profile)
-            || live_owner(profile)
+            || (self.refresh_enabled && live_owner(profile))
         {
             return None;
         }
