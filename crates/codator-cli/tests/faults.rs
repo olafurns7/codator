@@ -583,38 +583,53 @@ fn busy_accounts_are_visible_and_skipped_without_a_probe() {
     lock.release().unwrap();
 }
 
-/// Holds the account lock on another thread and releases it after `hold`.
-fn hold_lock(fix: &Fixture, name: &str, hold: Duration) -> std::thread::JoinHandle<()> {
-    let lock = fix.store.lock(Provider::Codex, name).unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(hold);
-        lock.release().unwrap();
-    })
+/// Runs `command` and calls `release` once its stderr shows `notice`, so the account is
+/// released only after the launch started waiting for it. Returns the output and stderr.
+fn release_when_waiting(
+    command: &mut Command,
+    notice: &str,
+    release: impl FnOnce(),
+) -> (Output, String) {
+    use std::io::{BufRead, BufReader};
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut release = Some(release);
+    let (mut seen, mut line) = (String::new(), String::new());
+    while stderr.read_line(&mut line).unwrap() > 0 {
+        if line.contains(notice)
+            && let Some(release) = release.take()
+        {
+            release();
+        }
+        seen.push_str(&line);
+        line.clear();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(release.is_none(), "the launch never waited: {seen}");
+    (output, seen)
 }
 
 #[test]
 fn launches_wait_a_bounded_time_for_a_busy_account() {
     let fix = Fixture::new();
     fix.account(Provider::Codex, "work");
-    for args in [
-        &["codex", "--account", "work", "exec"][..],
-        &["codex", "exec"],
+    for (args, notice) in [
+        (
+            &["codex", "--account", "work", "exec"][..],
+            "codator: waiting for codex account work (busy)",
+        ),
+        (
+            &["codex", "exec"],
+            "codator: waiting for a busy codex account",
+        ),
     ] {
-        let holder = hold_lock(&fix, "work", Duration::from_millis(700));
-        let output = fix
-            .command(args)
-            .env("CODATOR_TEST_LOCK_WAIT_MS", "10000")
-            .output()
-            .unwrap();
-        holder.join().unwrap();
+        let lock = fix.store.lock(Provider::Codex, "work").unwrap();
+        let (output, stderr) = release_when_waiting(
+            fix.command(args).env("CODATOR_TEST_LOCK_WAIT_MS", "10000"),
+            notice,
+            || lock.release().unwrap(),
+        );
         assert_code(&output, 0);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let notice = if args.len() == 4 {
-            "codator: waiting for codex account work (busy)"
-        } else {
-            "codator: waiting for a busy codex account"
-        };
-        assert!(stderr.contains(notice), "{args:?}: {stderr}");
         assert!(stderr.contains("using codex account work"), "{stderr}");
     }
 

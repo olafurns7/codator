@@ -299,41 +299,64 @@ fn launch(
             natives: daemon::natives(codex, claude),
             models,
         };
-        match client.request(&request, REQUEST_TIMEOUT) {
-            Ok(Reply::Select { candidates }) => {
-                match take_daemon_selection(
-                    store,
-                    provider,
-                    name.is_some(),
-                    candidates,
-                    &address,
-                    deadline,
-                    cancel,
-                )? {
-                    DaemonSelection::Locked {
-                        account,
-                        summary,
-                        lock,
-                    } => {
-                        let quota = Quota {
-                            known: summary.known,
-                            on_credits: summary.on_credits,
-                            ..Quota::default()
-                        };
-                        return exec_selected(
-                            store,
-                            &native,
-                            args,
-                            Candidate { account, quota },
+        // A busy account is waited for by repeating the whole Select, so every attempt uses
+        // fresh eligibility and never a candidate list from before the wait.
+        let mut client = Some(client);
+        let mut waiting = false;
+        loop {
+            let Some(next) = client
+                .take()
+                .or_else(|| daemon::reconnect(&address, cancel).ok())
+            else {
+                break;
+            };
+            let refusal = match next.request(&request, REQUEST_TIMEOUT) {
+                Ok(Reply::Select { candidates }) => {
+                    match take_daemon_selection(
+                        store,
+                        provider,
+                        name.is_some(),
+                        candidates,
+                        &address,
+                        cancel,
+                    )? {
+                        DaemonSelection::Locked {
+                            account,
+                            summary,
                             lock,
-                            cancel,
-                        );
+                        } => {
+                            let quota = Quota {
+                                known: summary.known,
+                                on_credits: summary.on_credits,
+                                ..Quota::default()
+                            };
+                            return exec_selected(
+                                store,
+                                &native,
+                                args,
+                                Candidate { account, quota },
+                                lock,
+                                cancel,
+                            );
+                        }
+                        DaemonSelection::Fallback { lost_prepare } => {
+                            reconcile = lost_prepare;
+                            break;
+                        }
+                        DaemonSelection::Busy(refusal) => refusal,
                     }
-                    DaemonSelection::Fallback { lost_prepare } => reconcile = lost_prepare,
                 }
+                Ok(Reply::Error { code, message }) if code == "E_SELECTION" => {
+                    if !busy_refusal(&message) {
+                        return Err(message);
+                    }
+                    message
+                }
+                _ => break,
+            };
+            if !wait_for_busy(provider, name, deadline, &mut waiting, cancel)? {
+                return Err(refusal);
             }
-            Ok(Reply::Error { code, message }) if code == "E_SELECTION" => return Err(message),
-            _ => {}
         }
     }
     let state = store.state_io();
@@ -368,67 +391,88 @@ enum DaemonSelection {
     Fallback {
         lost_prepare: Option<String>,
     },
+    /// Nothing was taken and at least one candidate was busy: the refusal to report if the
+    /// account stays busy until the deadline.
+    Busy(String),
 }
 
+const BUSY: &str = "account is busy";
+
+/// A daemon Select refusal that names a busy account, so a later Select may succeed.
+fn busy_refusal(message: &str) -> bool {
+    message == BUSY || message.ends_with(": busy)") || message.contains(": busy; ")
+}
+
+/// Before the next attempt: false at the deadline, otherwise a cancel-aware pause.
+fn wait_for_busy(
+    provider: Provider,
+    name: Option<&str>,
+    deadline: Instant,
+    waiting: &mut bool,
+    cancel: &Cancel,
+) -> Result<bool, String> {
+    check_cancel(cancel)?;
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    if !*waiting {
+        match name {
+            Some(name) => eprintln!("codator: waiting for {provider} account {name} (busy)"),
+            None => eprintln!("codator: waiting for a busy {provider} account"),
+        }
+        *waiting = true;
+    }
+    let until = deadline.min(Instant::now() + BUSY_RETRY);
+    while Instant::now() < until && !cancel.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
+    }
+    check_cancel(cancel)?;
+    Ok(true)
+}
+
+/// Take the first candidate whose lock is free, in the daemon's order, without waiting.
 fn take_daemon_selection(
     store: &Store,
     provider: Provider,
     explicit: bool,
     candidates: Vec<codator_ipc::LaunchCandidate>,
     address: &Address,
-    deadline: Instant,
     cancel: &Cancel,
 ) -> Result<DaemonSelection, String> {
-    let names: Vec<String> = candidates.iter().map(|c| c.account.clone()).collect();
-    let mut candidates: Vec<_> = candidates.into_iter().map(Some).collect();
-    let mut skipped = vec![String::new(); names.len()];
-    let mut pending: Vec<usize> = (0..names.len()).collect();
-    let mut waiting = false;
-    loop {
-        let mut busy = Vec::new();
-        for index in pending {
-            check_cancel(cancel)?;
-            let name = &names[index];
-            let candidate = candidates[index].as_ref().expect("pending candidate");
-            // An explicit launch has one candidate and waits for it. Automatic selection tries
-            // every candidate without waiting first, then retries only the busy ones.
-            let wait = if explicit { deadline } else { Instant::now() };
-            match take_candidate(store, provider, candidate, address, wait, cancel) {
-                Ok(Taken::Locked(account, lock)) => {
-                    let summary = candidates[index].take().expect("pending candidate").quota;
-                    return Ok(DaemonSelection::Locked {
-                        account,
-                        summary,
-                        lock,
-                    });
-                }
-                Ok(Taken::Fallback(lost_prepare)) => {
-                    return Ok(DaemonSelection::Fallback { lost_prepare });
-                }
-                Err(reason) if !explicit => {
-                    if reason == "account is busy" {
-                        skipped[index] = format!("{name}: busy");
-                        busy.push(index);
-                    } else {
-                        skipped[index] = format!("{name}: {reason}");
-                    }
-                }
-                Err(reason) => return Err(reason),
+    let mut skipped = Vec::new();
+    let mut busy = false;
+    for candidate in candidates {
+        check_cancel(cancel)?;
+        match take_candidate(store, provider, &candidate, address, cancel) {
+            Ok(Taken::Locked(account, lock)) => {
+                return Ok(DaemonSelection::Locked {
+                    account,
+                    summary: candidate.quota,
+                    lock,
+                });
             }
+            Ok(Taken::Fallback(lost_prepare)) => {
+                return Ok(DaemonSelection::Fallback { lost_prepare });
+            }
+            // The daemon released the lock after its probe, and a concurrent operation took
+            // it; its own PrepareLaunch reports the same.
+            Err(reason) if reason == BUSY => {
+                busy = true;
+                skipped.push(format!("{}: busy", candidate.account));
+            }
+            Err(reason) if !explicit => skipped.push(format!("{}: {reason}", candidate.account)),
+            Err(reason) => return Err(reason),
         }
-        let now = Instant::now();
-        if busy.is_empty() || now >= deadline {
-            return Err(format!(
-                "no eligible {provider} accounts ({})",
-                skipped.join("; ")
-            ));
-        }
-        if !waiting {
-            eprintln!("codator: waiting for a busy {provider} account");
-            waiting = true;
-        }
-        std::thread::sleep(BUSY_RETRY.min(deadline - now));
-        pending = busy;
+    }
+    let refusal = if explicit {
+        BUSY.to_owned()
+    } else {
+        format!("no eligible {provider} accounts ({})", skipped.join("; "))
+    };
+    if busy {
+        Ok(DaemonSelection::Busy(refusal))
+    } else {
+        Err(refusal)
     }
 }
 
@@ -442,7 +486,6 @@ fn take_candidate(
     provider: Provider,
     candidate: &codator_ipc::LaunchCandidate,
     address: &Address,
-    deadline: Instant,
     cancel: &Cancel,
 ) -> Result<Taken, String> {
     let name = &candidate.account;
@@ -460,9 +503,7 @@ fn take_candidate(
             _ => return Ok(Taken::Fallback(None)),
         }
     }
-    // The daemon released the lock after its probe; a concurrent probe may hold it now.
-    let lock =
-        lock_for_launch(store, provider, name, deadline, cancel).map_err(|err| err.to_string())?;
+    let lock = store.lock(provider, name).map_err(|err| err.to_string())?;
     check_cancel(cancel)?;
     validate_profile(store, &account)?;
     Ok(Taken::Locked(account, lock))
