@@ -62,7 +62,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "codator-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "codator-core",
  "codator-ipc",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "codator-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "httpdate",
  "regex",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "codator-ipc"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "codator-core",
  "rustix",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "codator-provider-claude"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "codator-core",
  "httpdate",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "codator-provider-codex"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "codator-core",
  "http",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "codatord"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "codator-cli",
  "codator-core",
