@@ -259,8 +259,8 @@ fn collect_account(
         row.reason = Some("unsafe profile directory".into());
         return Ok(row);
     };
-    if provider == Provider::Claude {
-        row.login_expires_at = claude::login_expiry(store, &account).map(timestamp);
+    if provider == Provider::Claude && !cfg!(target_os = "macos") {
+        row.login_expires_at = claude::login_expiry(store, &account, cancel).map(timestamp);
     }
     let lock = match store.lock(provider, &account.name) {
         Ok(lock) => lock,
@@ -283,6 +283,9 @@ fn collect_account(
         None
     };
     let outcome = probe(store, state, &account, model, options.refresh, cancel)?;
+    if provider == Provider::Claude && cfg!(target_os = "macos") {
+        row.login_expires_at = claude::login_expiry(store, &account, cancel).map(timestamp);
+    }
     let row = build_row(row, &account, store, outcome, model, SystemTime::now());
     drop(lock);
     Ok(row)

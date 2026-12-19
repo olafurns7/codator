@@ -104,7 +104,19 @@ pub fn identity(store: &Store, account: &Account) -> Identity {
     }
 }
 
-pub fn login_expiry(store: &Store, account: &Account) -> Option<SystemTime> {
+pub fn login_expiry(store: &Store, account: &Account, cancel: &Cancel) -> Option<SystemTime> {
+    // A Keychain login can supersede an old .credentials.json on macOS.
+    if cfg!(target_os = "macos") {
+        let dir = native_dir(store, account).ok()?;
+        let native = codator_core::process::find_native(Provider::Claude).ok()?;
+        return auth_status(&native, dir.path(), cancel, SETUP_TIMEOUT)
+            .ok()
+            .flatten();
+    }
+    file_login_expiry(store, account)
+}
+
+fn file_login_expiry(store: &Store, account: &Account) -> Option<SystemTime> {
     #[derive(Deserialize)]
     struct Credentials {
         #[serde(rename = "claudeAiOauth")]
@@ -162,24 +174,7 @@ fn recover_with_timeout(
     if candidate(&dir)?.is_none() {
         return Ok(());
     }
-    let output = collect_output(
-        native,
-        &["auth", "status", "--json"],
-        dir.path(),
-        Some(dir.path()),
-        MAX_FRAME,
-        timeout,
-        cancel,
-    )
-    .map_err(|error| match error {
-        OutputError::Start => "cannot start isolated Claude auth status",
-        OutputError::Io => "isolated Claude auth status output is unreadable",
-        OutputError::TooLarge => "isolated Claude auth status is too large",
-        OutputError::TimedOut => "isolated Claude auth status timed out",
-        OutputError::Cancelled => "Claude setup recovery cancelled",
-        OutputError::Exit => "isolated Claude auth status failed",
-    })?;
-    confirm_subscription(&output)?;
+    auth_status(native, dir.path(), cancel, timeout)?;
     check_cancel(cancel)?;
 
     // The native auth command can finish onboarding or rewrite the config itself.
@@ -215,7 +210,30 @@ fn replace_setup(dir: &Dir, name: &str, expected: &[u8], data: &[u8]) -> io::Res
     dir.replace_private_if_unchanged(name, SETUP_TEMP, Some(expected), data, 0o600)
 }
 
-fn confirm_subscription(output: &[u8]) -> Result<(), &'static str> {
+fn auth_status(
+    native: &Path,
+    profile: &Path,
+    cancel: &Cancel,
+    timeout: Duration,
+) -> Result<Option<SystemTime>, &'static str> {
+    let output = collect_output(
+        native,
+        &["auth", "status", "--json"],
+        profile,
+        Some(profile),
+        MAX_FRAME,
+        timeout,
+        cancel,
+    )
+    .map_err(|error| match error {
+        OutputError::Start => "cannot start isolated Claude auth status",
+        OutputError::Io => "isolated Claude auth status output is unreadable",
+        OutputError::TooLarge => "isolated Claude auth status is too large",
+        OutputError::TimedOut => "isolated Claude auth status timed out",
+        OutputError::Cancelled => "Claude setup recovery cancelled",
+        OutputError::Exit => "isolated Claude auth status failed",
+    })?;
+
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct AuthStatus {
@@ -223,10 +241,11 @@ fn confirm_subscription(output: &[u8]) -> Result<(), &'static str> {
         auth_method: Option<String>,
         api_provider: Option<String>,
         subscription_type: Option<String>,
+        login_expires_at: Option<serde_json::Value>,
     }
 
     let status: AuthStatus =
-        serde_json::from_slice(output).map_err(|_| "isolated Claude auth status is malformed")?;
+        serde_json::from_slice(&output).map_err(|_| "isolated Claude auth status is malformed")?;
     if status.logged_in == Some(true)
         && status.auth_method.as_deref() == Some("claude.ai")
         && status.api_provider.as_deref() == Some("firstParty")
@@ -235,7 +254,10 @@ fn confirm_subscription(output: &[u8]) -> Result<(), &'static str> {
             .as_deref()
             .is_some_and(known_subscription)
     {
-        Ok(())
+        Ok(status
+            .login_expires_at
+            .filter(serde_json::Value::is_string)
+            .and_then(|value| timestamp::reset(&value).ok().flatten()))
     } else {
         Err("isolated Claude auth status did not confirm a Claude.ai first-party subscription")
     }
@@ -531,7 +553,7 @@ exit 0"#,
         let (store, a) = account(dir.path());
         let credentials = a.native_dir.join(".credentials.json");
         let lock = wait_for_account_lock(&store, &a);
-        assert_eq!(login_expiry(&store, &a), None);
+        assert_eq!(file_login_expiry(&store, &a), None);
         for (data, expected) in [
             (
                 r#"{"claudeAiOauth":{"expiresAt":1,"accessToken":"fixture","refreshToken":"fixture"}}"#,
@@ -566,7 +588,7 @@ exit 0"#,
             (r#"{} {}"#, None),
         ] {
             write(&credentials, data, 0o600);
-            assert_eq!(login_expiry(&store, &a), expected);
+            assert_eq!(file_login_expiry(&store, &a), expected);
         }
         write(
             &credentials,
@@ -574,12 +596,12 @@ exit 0"#,
             0o600,
         );
         fs::set_permissions(&credentials, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(login_expiry(&store, &a), None);
+        assert_eq!(file_login_expiry(&store, &a), None);
         let target = dir.path().join("credentials");
         fs::rename(&credentials, &target).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(target, credentials).unwrap();
-        assert_eq!(login_expiry(&store, &a), None);
+        assert_eq!(file_login_expiry(&store, &a), None);
         lock.release().unwrap();
         wait_for_account_lock(&store, &a).release().unwrap();
     }

@@ -169,8 +169,9 @@ state file (§6).
 - **Phase 1:** the native control-protocol probe, ported exactly (`claude.go:187-288`): native `claude` in
   stream-json mode, `get_usage` control request, 20-second timeout per account, process group killed on
   completion or cancel, the probe environment allow-list of `claudeProbeEnv`. The native CLI keeps owning
-  token refresh. Codator never reads tokens in Phase 1, except `refreshTokenExpiresAt` for
-  `login_expires_at`, as Go does.
+  token refresh. For `login_expires_at` on macOS, Codator reads `loginExpiresAt` from the
+  profile's isolated `claude auth status --json` output. An unavailable date stays unknown.
+  Other platforms read only `refreshTokenExpiresAt` from the credentials file for this field.
 - **Phase 2:** `codatord` adds a direct `GET https://api.anthropic.com/api/oauth/usage` with the stored
   access token. Subscription identity requires a known `.credentials.json` `subscriptionType` and a
   `/api/oauth/profile` whose `account.email` and `organization.uuid` match the native config's

@@ -163,7 +163,10 @@ Use `codator status --refresh [codex|claude]` to retry a cached result or
 remembered login failure. It still honors profile locks and the manual retry
 interval. Direct Claude requests also honor the daemon's request budget and
 429 wait. Where Claude login expiry is available, status and
-`codator doctor claude` report it. See [Provider contract v2](docs/provider-contract-v2.md)
+`codator doctor claude` report it. On macOS, Codator asks the native Claude CLI
+for each profile’s login expiry because the local credentials file can be stale
+after a Keychain login. If Claude supplies no date, the expiry is unknown.
+See [Provider contract v2](docs/provider-contract-v2.md)
 for selection, rate-limit and auth rules.
 
 ## Linux daemon

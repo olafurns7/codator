@@ -1294,6 +1294,46 @@ fn native_mcp_launch_warns_and_continues_after_config_sharing_failure() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_expiry_uses_native_login_even_with_stale_file() {
+    let fix = Fixture::new();
+    let account = fix.account(Provider::Claude, "work");
+    write_private(
+        &account.native_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"refreshTokenExpiresAt":1001}}"#,
+    );
+    let auth = r#"
+if [ "$*" = 'auth status --json' ]; then
+    [ "$PWD" = "$CLAUDE_CONFIG_DIR" ] && [ "$PWD" = "$CLAUDE_SECURESTORAGE_CONFIG_DIR" ] || exit 1
+    printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max","loginExpiresAt":"2099-01-17T12:12:16.736Z"}'
+    exit 0
+fi
+"#;
+    fix.script("claude", &format!("{CLAUDE}\n{auth}\n{CAPTURE}"));
+    let status = &["status", "--json", "--model", "sonnet", "claude"];
+    assert_eq!(
+        fix.report(status)["accounts"][0]["login_expires_at"],
+        "2099-01-17T12:12:16Z"
+    );
+    let lock = fix.store.lock(Provider::Claude, "work").unwrap();
+    let busy = fix.report(status);
+    assert_eq!(busy["accounts"][0]["state"], "busy");
+    assert!(busy["accounts"][0]["login_expires_at"].is_null());
+    lock.release().unwrap();
+    let doctor = fix.command(&["doctor", "claude"]).output().unwrap();
+    assert_code(&doctor, 0);
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("login expires in"));
+    let launch = fix
+        .command(&["claude", "--account", "work", "--model", "sonnet"])
+        .output()
+        .unwrap();
+    assert_code(&launch, 0);
+    assert!(!String::from_utf8_lossy(&launch.stderr).contains("login expired"));
+    fix.script("claude", &format!("{CLAUDE}\nexit 1"));
+    assert!(fix.report(status)["accounts"][0]["login_expires_at"].is_null());
+}
+
 #[test]
 fn claude_config_json_setup_recovery() {
     assert_claude_setup_recovery(".config.json");
