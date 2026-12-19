@@ -22,7 +22,7 @@ pub fn doctor(
                     .map_err(|err| err.to_string())?;
                 match provider {
                     Provider::Claude => {
-                        claude_logins(out, SystemTime::now())?;
+                        claude_logins(out, SystemTime::now(), cancel)?;
                         true
                     }
                     Provider::Codex => codex_sandbox(out, cancel)?,
@@ -44,7 +44,7 @@ pub fn doctor(
     }
 }
 
-fn claude_logins(out: &mut dyn Write, now: SystemTime) -> Result<(), String> {
+fn claude_logins(out: &mut dyn Write, now: SystemTime, cancel: &Cancel) -> Result<(), String> {
     let Ok(store) = Store::open_existing_from_env() else {
         return Ok(());
     };
@@ -56,7 +56,8 @@ fn claude_logins(out: &mut dyn Write, now: SystemTime) -> Result<(), String> {
             .account
             .as_ref()
             .ok()
-            .and_then(|account| claude::login_expiry(&store, account));
+            .and_then(|account| claude::login_expiry(&store, account, cancel));
+        check_cancel(cancel)?;
         let text = if let Some(expires) = expires {
             let (mut text, warn) = claude::login_expiry_text(expires, now);
             if warn {

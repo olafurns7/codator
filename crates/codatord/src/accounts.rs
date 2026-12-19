@@ -143,7 +143,8 @@ impl Accounts {
                 if let Ok(account) = entry.account {
                     let model = if provider == Provider::Claude {
                         row.login_expires_at =
-                            claude::login_expiry(&self.store, &account).map(timestamp);
+                            claude::login_expiry(&self.store, &account, &self.cancel)
+                                .map(timestamp);
                         account_model(models, &account.name, model)
                     } else {
                         None

@@ -664,7 +664,7 @@ fn exec_selected(
     }
     eprintln!("codator: using {provider} account {}{usage}", account.name);
     if provider == Provider::Claude
-        && let Some(expires) = claude::login_expiry(store, &account)
+        && let Some(expires) = claude::login_expiry(store, &account, cancel)
     {
         let (text, warn) = claude::login_expiry_text(expires, SystemTime::now());
         if warn {
